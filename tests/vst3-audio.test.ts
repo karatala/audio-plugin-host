@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { decodeVst3Render, decodeVst3Samples, encodeVst3Render, encodeVst3Samples, vst3MaxRenderBytes, type Vst3AudioBlock } from "../client/vst3-audio";
 import { Vst3RemoteSession } from "../client/vst3-remote-session";
+import { encodeVst3State, decodeVst3State, type Vst3State } from "../client/vst3-state";
 
 const block = (): Vst3AudioBlock => ({ samples: Float32Array.of(-0.5, 0.5, -0, 1, 0.25, -1, 0, 0), samplePosition: 12000, quarterPosition: 3.5, tempo: 93.5, playing: true, notes: [{ on: false, offset: 3, channel: 0, pitch: 69, noteId: 7, velocity: 0 }, { on: true, offset: 1, channel: 0, pitch: 69, noteId: 7, velocity: 0.5 }, { on: true, offset: 1, channel: 1, pitch: 72, noteId: 8, velocity: 0.25 }], parameters: [{ id: 17, offset: 2, value: 0.75 }] });
 const info = { endpoint: "/audio", sessionId: "1".repeat(64), latencySamples: 23 };
@@ -65,4 +66,26 @@ test("remote VST3 session returns exact PCM and closes after invalid audio", asy
   invalid = true;
   await expect(session.render(block())).rejects.toThrow("invalid audio");
   expect(methods).toEqual(["POST", "POST", "DELETE"]);
+});
+
+test("remote VST3 state preserves opaque bytes and rejects incomplete envelopes", async () => {
+  let state: Vst3State = { component: Uint8Array.of(0, 255, 17), controller: Uint8Array.of(128) };
+  const original = structuredClone(state);
+  const request: typeof fetch = (async (_input: RequestInfo | URL, options?: RequestInit) => {
+    if (options?.method === "DELETE") return new Response(null, { status: 204 });
+    if (options?.method === "PUT") { state = decodeVst3State(new Uint8Array(await new Response(options.body).arrayBuffer())); return new Response(null, { status: 204 }); }
+    return new Response(encodeVst3State(state));
+  }) as typeof fetch;
+  const session = new Vst3RemoteSession(info, request);
+  expect(await session.save()).toEqual(original);
+  await session.load({ component: Uint8Array.of(17, 128), controller: new Uint8Array() });
+  expect(await session.save()).toEqual(state);
+  await session.load(original);
+  expect(await session.save()).toEqual(original);
+  const encoded = encodeVst3State(state), padded = new Uint8Array(encoded.length + 4); padded.set(encoded, 2);
+  expect(decodeVst3State(padded.subarray(2, 2 + encoded.length))).toEqual(state);
+  expect(() => decodeVst3State(encoded.subarray(0, encoded.length - 1))).toThrow("complete state");
+  const corrupt = encoded.slice(); new DataView(corrupt.buffer).setUint32(0, 0xffffffff, true);
+  expect(() => decodeVst3State(corrupt)).toThrow("complete state");
+  await session.close();
 });

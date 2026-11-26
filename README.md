@@ -26,8 +26,10 @@ The test fixture is Windows-only. macOS/Linux host sources are configured but ne
 
 Run `bun test tests/vst3-audio.test.ts` for portable framing and controlled HTTP lifecycle checks without a native build. The HTTP adapter uses POST with `application/octet-stream` and `Authorization: Bearer <sessionId>`, receives raw little-endian stereo float32, and uses the same endpoint and capability with DELETE to close. The consumer chooses the endpoint and authorizes session creation.
 
+GET on that endpoint saves opaque plugin state; PUT restores it and returns an empty successful response. `client/vst3-state.ts` encodes two uint32 little-endian lengths followed by component and controller bytes. The combined state limit is 64 MiB. State operations and rendering use the same pending-operation guard and close cancellation. Project file layout and external plugin resources remain consumer concerns.
+
 `audio-plugin-host --scan PATH` returns audio classes as JSON without creating every audio instance. `--process PATH CLASS_ID SAMPLE_RATE` creates one instance, then accepts blocks over stdin and returns audio/state on stdout. SDK diagnostics go to stderr. The current adapter accepts float32 mono/stereo outputs, up to 4096 frames per block, sample-offset notes and normalized parameters, sample/quarter-note positions, tempo and playing state. Component/controller state uses opaque bytes. The client has a 30-second response bound and a 64 MiB combined state bound. See PROTOCOL.md for the exact framing.
 
 ## Current scope
 
-The initial native fixture checks module discovery, stereo processing, note and parameter offsets, state restore and invalid requests. Native plugin windows, richer event handling, latency compensation and consumer project integration remain open. Rachana keeps folder settings, track assignments and shared transport in its own repository.
+The initial native fixture checks module discovery, stereo processing, note and parameter offsets, state restore and invalid requests. Native plugin windows, richer event handling and latency compensation remain open. Project integration belongs to consumers. Rachana keeps folder settings, track assignments and shared transport in its own repository.

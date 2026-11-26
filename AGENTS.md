@@ -17,6 +17,7 @@
 - Preserve the existing repository LICENSE. Keep upstream notices and licenses separate and unchanged.
 - The caller owns transport, event timing, routes, project data and output devices. The host advances only by the requested frames.
 - `vst3-audio.ts` shares the exact render framing between the pipe and browser connection. `vst3-remote-session.ts` takes a caller-supplied endpoint/session capability, allows one pending audio block and cancels it on close. The consumer owns endpoint authorization, class lookup and process disposal on page/application changes. Report latency without applying compensation in the client.
+- `vst3-state.ts` owns the browser-safe opaque component/controller state type and framing: two uint32 little-endian lengths, then exact bytes, with a combined 64 MiB limit. The remote session uses GET to save and PUT to load on the same authenticated endpoint. State and rendering share one pending-operation guard; no score or preset-file schema belongs here.
 - Keep OS/user folder policy, settings storage and UI in the consumer.
 - Keep compiler output, caches, local settings and diagnostics in ignored `tmp/`. Do not distribute the test fixture as a sound.
 - Before removing uncommitted work, preserve it in a named Git stash. Move obsolete files into `.deleted/`; do not delete them.

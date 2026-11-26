@@ -1,4 +1,5 @@
 import { encodeVst3Render, decodeVst3Samples, type Vst3AudioBlock } from "./vst3-audio";
+import { encodeVst3State, decodeVst3State, type Vst3State } from "./vst3-state";
 
 export interface Vst3RemoteSessionInfo { endpoint: string; sessionId: string; latencySamples: number; }
 
@@ -11,19 +12,30 @@ export class Vst3RemoteSession {
     this.latencySamples = info.latencySamples;
   }
   async render(block: Vst3AudioBlock) {
+    const response = await this.operation("POST", encodeVst3Render(block));
+    try { return decodeVst3Samples(response, block.samples.length); }
+    catch (error) { void this.close().catch(() => {}); throw error; }
+  }
+  async save() {
+    const response = await this.operation("GET");
+    try { return decodeVst3State(response); }
+    catch (error) { void this.close().catch(() => {}); throw error; }
+  }
+  async load(state: Vst3State) { await this.operation("PUT", encodeVst3State(state)); }
+  private async operation(method: string, bytes?: Uint8Array<ArrayBuffer>) {
     if (this.closed) throw new Error("The plugin was closed. Reopen it before sending more audio.");
     if (this.pending) throw new Error("The previous plugin audio block is still pending. Wait for its response before sending the next block.");
-    const bytes = encodeVst3Render(block), controller = new AbortController();
+    const controller = new AbortController();
     this.pending = controller;
     const timeout = setTimeout(() => controller.abort(new Error("The VST3 plugin did not respond within 30 seconds. Reopen it or select another plugin.")), 30000);
     try {
-      const response = await this.request(this.info.endpoint, { method: "POST", headers: { Authorization: `Bearer ${this.info.sessionId}`, "Content-Type": "application/octet-stream" }, body: bytes, signal: controller.signal, cache: "no-store" });
-      if (!response.ok) throw new Error("Cannot process audio with this VST3 plugin. Reopen it or select another plugin.");
-      const output = decodeVst3Samples(new Uint8Array(await response.arrayBuffer()), block.samples.length);
+      const response = await this.request(this.info.endpoint, { method, headers: { Authorization: `Bearer ${this.info.sessionId}`, "Content-Type": "application/octet-stream" }, body: bytes, signal: controller.signal, cache: "no-store" });
+      if (!response.ok) throw new Error(method === "PUT" ? "Cannot restore this VST3 preset. Install the matching plugin version or choose another preset." : method === "GET" ? "Cannot save this VST3 preset. Keep the project open, reopen the plugin and try again." : "Cannot process audio with this VST3 plugin. Reopen it or select another plugin.");
+      const output = new Uint8Array(await response.arrayBuffer());
       if (this.closed) throw new Error("The plugin was closed. Reopen it before sending more audio.");
       return output;
     } catch (error) {
-      const failure = controller.signal.aborted ? controller.signal.reason : error;
+      const failure = controller.signal.aborted ? controller.signal.reason : error instanceof TypeError ? new Error("Cannot reach the VST3 audio process. Reopen the plugin in the desktop application and try again.") : error;
       void this.close().catch(() => {});
       throw failure;
     } finally { clearTimeout(timeout); this.pending = null; }

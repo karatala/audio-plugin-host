@@ -1,7 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { encodeVst3Render, decodeVst3Samples, type Vst3AudioBlock } from "./vst3-audio";
 export type { Vst3AudioBlock, Vst3NoteEvent, Vst3ParameterEvent } from "./vst3-audio";
-export interface Vst3State { component: Uint8Array; controller: Uint8Array; }
+import type { Vst3State } from "./vst3-state";
+export type { Vst3State } from "./vst3-state";
 
 export class Vst3Session {
   private readonly child: ChildProcessWithoutNullStreams;
