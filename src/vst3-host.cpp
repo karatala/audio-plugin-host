@@ -1,0 +1,233 @@
+#include "public.sdk/source/vst/hosting/module.h"
+#include "public.sdk/source/vst/hosting/plugprovider.h"
+#include "public.sdk/source/vst/hosting/hostclasses.h"
+#include "public.sdk/source/vst/hosting/processdata.h"
+#include "public.sdk/source/vst/hosting/eventlist.h"
+#include "public.sdk/source/vst/hosting/parameterchanges.h"
+#include "public.sdk/source/vst/utility/memoryibstream.h"
+#include "public.sdk/source/vst/utility/stringconvert.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
+#include "pluginterfaces/vst/ivsteditcontroller.h"
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
+
+namespace RachanaAudio {
+
+using namespace Steinberg;
+using namespace Steinberg::Vst;
+
+std::string jsonString(const std::string& value) {
+    std::string result = "\"";
+    const char digits[] = "0123456789abcdef";
+    for (const unsigned char character : value) {
+        if (character == '"' || character == '\\') { result += '\\'; result += character; }
+        else if (character < 32) { result += "\\u00"; result += digits[character >> 4]; result += digits[character & 15]; }
+        else result += character;
+    }
+    return result + '"';
+}
+
+void readBytes(void* output, size_t size) {
+    if (!std::cin.read(static_cast<char*>(output), size)) throw std::runtime_error("The audio request ended before all data arrived. Reopen the plugin and try again.");
+}
+
+class Plugin {
+public:
+    Plugin(const std::string& path, const std::string& classId, double sampleRate) : sampleRate(sampleRate) {
+        std::string error;
+        this->module = VST3::Hosting::Module::create(path, error);
+        if (!this->module) throw std::runtime_error("Cannot load the VST3 plugin. Use a complete plugin for this operating system and processor, then scan again.");
+        PluginContextFactory::instance().setPluginContext(&this->application);
+        for (const auto& info : this->module->getFactory().classInfos()) if (info.category() == kVstAudioEffectClass && info.ID().toString() == classId) {
+            this->provider = owned(new PlugProvider(this->module->getFactory(), info, true));
+            break;
+        }
+        if (!this->provider || !this->provider->initialize()) throw std::runtime_error("Cannot start this VST3 instrument or effect. Select another plugin or reinstall this one.");
+        this->component = this->provider->getComponentPtr();
+        this->controller = this->provider->getControllerPtr();
+        this->processor = U::cast<IAudioProcessor>(this->component);
+        if (!this->processor || this->processor->canProcessSampleSize(kSample32) != kResultTrue) throw std::runtime_error("This plugin cannot process float32 audio. Select a plugin that supports float32 processing.");
+        for (const auto direction : { kInput, kOutput }) {
+            for (int32 idx = 0; idx < this->component->getBusCount(kAudio, direction); idx++) {
+                BusInfo info {};
+                if (this->component->getBusInfo(kAudio, direction, idx, info) != kResultOk) throw std::runtime_error("Cannot read the plugin audio connections. Reinstall the plugin or select another one.");
+                this->component->activateBus(kAudio, direction, idx, info.busType == kMain);
+            }
+            for (int32 idx = 0; idx < this->component->getBusCount(kEvent, direction); idx++) this->component->activateBus(kEvent, direction, idx, idx == 0);
+        }
+        ProcessSetup setup { kRealtime, kSample32, 4096, sampleRate };
+        if (this->processor->setupProcessing(setup) != kResultOk || !this->data.prepare(*this->component, 4096, kSample32)) throw std::runtime_error("Cannot prepare plugin audio. Select another plugin and try again.");
+        if (!this->data.numOutputs || this->data.outputs[0].numChannels < 1 || this->data.outputs[0].numChannels > 2) throw std::runtime_error("This audio connection needs a mono or stereo plugin output. Select a mono or stereo instrument or effect.");
+        if (this->component->setActive(true) != kResultOk || this->processor->setProcessing(true) != kResultOk) throw std::runtime_error("Cannot activate the plugin. Close its other instances and try again.");
+        this->active = true;
+        this->data.inputEvents = &this->events;
+        this->data.inputParameterChanges = &this->parameters;
+        this->data.processContext = &this->context;
+        this->data.processMode = kRealtime;
+        this->data.symbolicSampleSize = kSample32;
+        std::cout << "READY " << this->processor->getLatencySamples() << '\n' << std::flush;
+    }
+
+    ~Plugin() {
+        if (this->active) { this->processor->setProcessing(false); this->component->setActive(false); }
+        this->data.unprepare();
+        this->processor.reset(); this->controller.reset(); this->component.reset(); this->provider.reset();
+        PluginContextFactory::instance().setPluginContext(nullptr);
+    }
+
+    void render(std::istringstream& command) {
+        uint32_t frames = 0, noteCount = 0, parameterCount = 0;
+        int64 samplePosition = 0;
+        double tempo = 0, quarterPosition = 0;
+        int playing = 0;
+        if (!(command >> frames >> samplePosition >> tempo >> quarterPosition >> playing >> noteCount >> parameterCount) || frames < 1 || frames > 4096 || samplePosition < 0 || !std::isfinite(tempo) || tempo <= 0 || !std::isfinite(quarterPosition) || noteCount > 4096 || parameterCount > 4096 || (playing != 0 && playing != 1)) throw std::runtime_error("Cannot read the audio block. Reopen the plugin and try again.");
+        std::vector<float> samples(frames * 2);
+        readBytes(samples.data(), samples.size() * sizeof(float));
+        for (const auto direction : { kInput, kOutput }) {
+            const int32 busCount = direction == kInput ? this->data.numInputs : this->data.numOutputs;
+            auto* buses = direction == kInput ? this->data.inputs : this->data.outputs;
+            for (int32 idx = 0; idx < busCount; idx++) {
+                buses[idx].silenceFlags = 0;
+                for (int32 channel = 0; channel < buses[idx].numChannels; channel++) {
+                    auto* buffer = buses[idx].channelBuffers32[channel];
+                    for (uint32_t frame = 0; frame < frames; frame++) buffer[frame] = direction == kInput && idx == 0 ? samples[frame * 2 + std::min(channel, 1)] : 0;
+                }
+            }
+        }
+        this->events.clear();
+        this->parameters.clearQueue();
+        for (uint32_t idx = 0; idx < noteCount; idx++) {
+            uint32_t fields[5]; float velocity = 0;
+            readBytes(fields, sizeof(fields)); readBytes(&velocity, sizeof(velocity));
+            if (fields[0] > 1 || fields[1] >= frames || fields[2] > 15 || fields[3] > 127 || fields[4] > 0x7fffffff || !std::isfinite(velocity) || velocity < 0 || velocity > 1) throw std::runtime_error("Cannot read the plugin note. Reopen the plugin and try again.");
+            Event event {};
+            event.sampleOffset = static_cast<int32>(fields[1]);
+            event.type = fields[0] ? Event::kNoteOnEvent : Event::kNoteOffEvent;
+            if (fields[0]) event.noteOn = { static_cast<int16>(fields[2]), static_cast<int16>(fields[3]), 0, velocity, 0, static_cast<int32>(fields[4]) };
+            else event.noteOff = { static_cast<int16>(fields[2]), static_cast<int16>(fields[3]), velocity, static_cast<int32>(fields[4]), 0 };
+            if (this->events.addEvent(event) != kResultOk) throw std::runtime_error("Too many plugin notes in one audio block. Reduce the notes in this passage and try again.");
+        }
+        for (uint32_t idx = 0; idx < parameterCount; idx++) {
+            uint32_t fields[2]; double value = 0;
+            readBytes(fields, sizeof(fields)); readBytes(&value, sizeof(value));
+            if (fields[1] >= frames || !std::isfinite(value) || value < 0 || value > 1) throw std::runtime_error("Cannot read a plugin parameter. Use a value from 0 to 1, for example 0.5, and try again.");
+            int32 queueIndex = 0, pointIndex = 0;
+            this->parameters.addParameterData(fields[0], queueIndex)->addPoint(fields[1], value, pointIndex);
+        }
+        this->data.numSamples = static_cast<int32>(frames);
+        this->context.sampleRate = this->sampleRate;
+        this->context.projectTimeSamples = samplePosition;
+        this->context.projectTimeMusic = quarterPosition;
+        this->context.tempo = tempo;
+        this->context.state = ProcessContext::kProjectTimeMusicValid | ProcessContext::kTempoValid | (playing ? ProcessContext::kPlaying : 0);
+        if (this->processor->process(this->data) != kResultOk) throw std::runtime_error("The plugin could not process this audio block. Reopen it or select another plugin.");
+        for (uint32_t idx = 0; idx < frames; idx++) for (int32 channel = 0; channel < 2; channel++) {
+            const float value = this->data.outputs[0].channelBuffers32[std::min(channel, this->data.outputs[0].numChannels - 1)][idx];
+            if (!std::isfinite(value)) throw std::runtime_error("The plugin returned invalid audio. Stop playback and select another plugin.");
+            samples[idx * 2 + channel] = value;
+        }
+        std::cout << "AUDIO " << samples.size() * sizeof(float) << '\n';
+        std::cout.write(reinterpret_cast<const char*>(samples.data()), samples.size() * sizeof(float));
+        std::cout.flush();
+    }
+
+    void save() {
+        ResizableMemoryIBStream componentState, controllerState;
+        if (this->component->getState(&componentState) != kResultOk) throw std::runtime_error("The plugin could not save its state. Keep the project open and try again.");
+        if (this->controller) this->controller->getState(&controllerState);
+        const auto componentBytes = componentState.take(); const auto controllerBytes = controllerState.take();
+        std::cout << "STATE " << componentBytes.size() << ' ' << controllerBytes.size() << '\n';
+        std::cout.write(reinterpret_cast<const char*>(componentBytes.data()), componentBytes.size());
+        std::cout.write(reinterpret_cast<const char*>(controllerBytes.data()), controllerBytes.size()); std::cout.flush();
+    }
+
+    void load(std::istringstream& command) {
+        uint32_t componentSize = 0, controllerSize = 0;
+        if (!(command >> componentSize >> controllerSize) || uint64_t(componentSize) + controllerSize > 64 * 1024 * 1024) throw std::runtime_error("Cannot read the plugin state. Select a complete state smaller than 64 MiB and try again.");
+        ResizableMemoryIBStream componentState, controllerState;
+        std::vector<uint8> bytes(componentSize); readBytes(bytes.data(), bytes.size()); componentState.write(bytes.data(), componentSize, nullptr); componentState.rewind();
+        if (this->component->setState(&componentState) != kResultOk) throw std::runtime_error("The plugin rejected its saved state. Install the matching plugin version and try again.");
+        if (this->controller) { componentState.rewind(); this->controller->setComponentState(&componentState); }
+        bytes.resize(controllerSize); readBytes(bytes.data(), bytes.size()); controllerState.write(bytes.data(), controllerSize, nullptr); controllerState.rewind();
+        if (controllerSize && this->controller && this->controller->setState(&controllerState) != kResultOk) throw std::runtime_error("The plugin rejected its controller settings. Install the matching plugin version and try again.");
+        std::cout << "OK\n" << std::flush;
+    }
+
+private:
+    HostApplication application;
+    VST3::Hosting::Module::Ptr module;
+    IPtr<PlugProvider> provider;
+    IPtr<IComponent> component;
+    IPtr<IEditController> controller;
+    IPtr<IAudioProcessor> processor;
+    HostProcessData data;
+    EventList events { 4096 };
+    ParameterChanges parameters;
+    ProcessContext context {};
+    double sampleRate;
+    bool active = false;
+};
+
+int run(const std::vector<std::string>& arguments) {
+    PlugProvider::setErrorStream(&std::cerr);
+    if (arguments.size() == 2 && arguments[0] == "--scan") {
+        std::string error;
+        const auto module = VST3::Hosting::Module::create(arguments[1], error);
+        if (!module) throw std::runtime_error("Cannot load this VST3 file. Use a complete plugin for this operating system and processor, then scan again.");
+        std::cout << "[";
+        bool first = true;
+        for (const auto& info : module->getFactory().classInfos()) if (info.category() == kVstAudioEffectClass) {
+            if (!first) std::cout << ',';
+            first = false;
+            std::cout << "{\"id\":" << jsonString(info.ID().toString()) << ",\"name\":" << jsonString(info.name()) << ",\"vendor\":" << jsonString(info.vendor()) << ",\"version\":" << jsonString(info.version()) << ",\"category\":" << jsonString(info.subCategoriesString()) << "}";
+        }
+        std::cout << "]\n"; return 0;
+    }
+    if (arguments.size() != 4 || arguments[0] != "--process") throw std::runtime_error("Choose --scan with a VST3 path, or --process with a VST3 path, class ID and sample rate, for example 48000.");
+    const double sampleRate = std::stod(arguments[3]);
+    if (!std::isfinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) throw std::runtime_error("Cannot use this sample rate. Select a rate from 8000 to 192000 Hz, for example 48000.");
+    Plugin plugin(arguments[1], arguments[2], sampleRate);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.size() > 256) throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
+        std::istringstream command(line); command.imbue(std::locale::classic());
+        std::string operation; command >> operation;
+        if (operation == "render") plugin.render(command);
+        else if (operation == "save") plugin.save();
+        else if (operation == "load") plugin.load(command);
+        else if (operation == "close") return 0;
+        else throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
+    }
+    return 0;
+}
+
+}
+
+#if defined(_WIN32)
+int wmain(int count, wchar_t* values[]) {
+    _setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY);
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::vector<std::string> arguments;
+    for (int idx = 1; idx < count; idx++) arguments.push_back(Steinberg::Vst::StringConvert::convert(reinterpret_cast<const char16_t*>(values[idx])));
+    int result = 1;
+    try { result = RachanaAudio::run(arguments); } catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return result;
+}
+#else
+int main(int count, char* values[]) {
+    try { return RachanaAudio::run(std::vector<std::string>(values + 1, values + count)); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}
+#endif

@@ -1,0 +1,10 @@
+/tmp/
+/.deleted/
+/node_modules/
+/out/
+/.vscode/settings.json
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+desktop.ini

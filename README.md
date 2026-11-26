@@ -1,0 +1,29 @@
+# Audio Plugin Host
+
+A native VST3 process with a TypeScript client. The consumer supplies audio blocks, musical events and transport positions. The host owns plugin instances and native resources. It has no score model, application clock, output device, UI framework or user-folder policy.
+
+The repository uses its existing GPL-3.0 license. The upstream Git submodule at `vendor/vst3-sdk` pins `v3.8.1_build_84` (`3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96`) and has its own MIT notice. Initialize the SDK and its upstream dependencies recursively. Third-party plugins retain their own licenses. Develop on `dev`. Consumers pin a commit.
+
+## Focused Windows component check
+
+Use CMake 3.25 or later, a C++17 compiler and Bun. Run from this repository's root:
+
+```powershell
+cmake -S . -B tmp/native -G "Visual Studio 17 2022" -A x64
+cmake --build tmp/native --config Release --target audio-plugin-host audio-plugin-host-fixture --parallel 4
+bun test tests/vst3-host.test.ts
+```
+
+The test fixture is Windows-only. macOS/Linux host sources are configured but need separate build checks. The test does not open an application window or audio device. Keep all generated output in ignored tmp/.
+
+## Client and process
+
+- `client/vst3-plugin.ts` defines module-class metadata and validation.
+- `client/vst3-probe.ts` inspects one module in a bounded separate process. Folder selection, recursion, caching and duplicate policy belong to the consumer.
+- `client/vst3-session.ts` owns one audio process, binary requests, response limits and disposal.
+
+`audio-plugin-host --scan PATH` returns audio classes as JSON without creating every audio instance. `--process PATH CLASS_ID SAMPLE_RATE` creates one instance, then accepts blocks over stdin and returns audio/state on stdout. SDK diagnostics go to stderr. The current adapter accepts float32 mono/stereo outputs, up to 4096 frames per block, sample-offset notes and normalized parameters, sample/quarter-note positions, tempo and playing state. Component/controller state uses opaque bytes. The client has a 30-second response bound and a 64 MiB combined state bound. See PROTOCOL.md for the exact framing.
+
+## Current scope
+
+The initial native fixture checks module discovery, stereo processing, note and parameter offsets, state restore and invalid requests. Native plugin windows, richer event handling, latency compensation and consumer project integration remain open. Rachana keeps folder settings, track assignments and shared transport in its own repository.
