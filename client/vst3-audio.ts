@@ -4,6 +4,12 @@ export interface Vst3ControlEvent { kind: "midi" | "volume" | "tuning"; offset: 
 export interface Vst3AudioBlock { samples: Float32Array; samplePosition: number; quarterPosition: number; tempo: number; playing: boolean; notes?: Vst3NoteEvent[]; parameters?: Vst3ParameterEvent[]; controls?: Vst3ControlEvent[]; }
 export const vst3MaxRenderBytes = 256 + 4096 * 8 + 4096 * 28 + 4096 * 16 + 4096 * 24;
 
+export function parseVst3Latency(value: string | null) {
+  const frames = value !== null && /^[0-9]+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isSafeInteger(frames) || frames < 0 || frames > 0xffffffff) throw new Error("The VST3 plugin reported an invalid audio delay. Update it or select another plugin.");
+  return frames;
+}
+
 function validateBlock(block: Vst3AudioBlock) {
   const frames = block.samples.length / 2, notes = block.notes ?? [], parameters = block.parameters ?? [], controls = block.controls ?? [];
   if (!Number.isInteger(frames) || frames < 1 || frames > 4096 || !Number.isSafeInteger(block.samplePosition) || block.samplePosition < 0 || !Number.isFinite(block.quarterPosition) || !Number.isFinite(block.tempo) || block.tempo <= 0 || typeof block.playing !== "boolean" || notes.length > 4096 || parameters.length > 4096 || block.samples.some(value => !Number.isFinite(value))) throw new Error("Cannot send this audio block. Use 1 to 4096 stereo frames and a positive tempo, for example 120 BPM.");

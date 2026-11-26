@@ -43,7 +43,7 @@ nativeTest("native VST3 effect processes stereo and restores independent instanc
     expect(await session.render(block(samples))).toEqual(samples.map(value => value * 0.25));
     const saved = await session.save();
     expect(new DataView(saved.component.buffer).getFloat32(0, true)).toBe(0.25);
-    const changed = new Uint8Array(4); new DataView(changed.buffer).setFloat32(0, 0.5, true);
+    const changed = new Uint8Array(8); new DataView(changed.buffer).setFloat32(0, 0.5, true);
     await session.load({ component: changed, controller: new Uint8Array() });
     expect(await session.render(block(samples))).toEqual(samples.map(value => value * 0.5));
     await session.load(saved);
@@ -53,6 +53,24 @@ nativeTest("native VST3 effect processes stereo and restores independent instanc
     const automated = await session.render({ ...block(new Float32Array(512).fill(1)), parameters: [{ id: 17, offset: 32, value: 0.75 }] });
     expect(automated.subarray(0, 64).every(value => value === 0.25)).toBe(true);
     expect(automated.subarray(64).every(value => value === 0.75)).toBe(true);
+  } finally { session.dispose(); }
+});
+
+nativeTest("native VST3 state reports its actual restored latency and detects a later change", async () => {
+  const session = new Vst3Session(host, plugin, effectId, 48000);
+  try {
+    expect(await session.ready).toBe(0);
+    const changed = new Uint8Array(8), view = new DataView(changed.buffer);
+    view.setFloat32(0, 0.5, true); view.setUint32(4, 64, true);
+    await session.load({ component: changed, controller: new Uint8Array() });
+    expect(session.latencySamples).toBe(64);
+    const samples = Float32Array.from({ length: 256 }, (_, idx) => idx / 512);
+    const rendered = await session.render(block(samples));
+    expect(rendered.subarray(0, 128).every(value => value === 0)).toBe(true);
+    expect(rendered.subarray(128)).toEqual(samples.subarray(0, 128).map(value => value * 0.5));
+    view.setUint32(4, 0, true); await session.load({ component: changed, controller: new Uint8Array() });
+    expect(session.latencySamples).toBe(0);
+    await expect(session.render({ ...block(samples), parameters: [{ id: 19, offset: 0, value: 0.5 }] })).rejects.toThrow("changed its audio delay");
   } finally { session.dispose(); }
 });
 

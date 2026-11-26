@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { decodeVst3Render, decodeVst3Samples, encodeVst3Render, encodeVst3Samples, vst3MaxRenderBytes, type Vst3AudioBlock } from "../client/vst3-audio";
+import { decodeVst3Render, decodeVst3Samples, encodeVst3Render, encodeVst3Samples, parseVst3Latency, vst3MaxRenderBytes, type Vst3AudioBlock } from "../client/vst3-audio";
 import { Vst3RemoteSession } from "../client/vst3-remote-session";
 import { encodeVst3State, decodeVst3State, type Vst3State } from "../client/vst3-state";
 
@@ -89,12 +89,13 @@ test("remote VST3 state preserves opaque bytes and rejects incomplete envelopes"
   const original = structuredClone(state);
   const request: typeof fetch = (async (_input: RequestInfo | URL, options?: RequestInit) => {
     if (options?.method === "DELETE") return new Response(null, { status: 204 });
-    if (options?.method === "PUT") { state = decodeVst3State(new Uint8Array(await new Response(options.body).arrayBuffer())); return new Response(null, { status: 204 }); }
+    if (options?.method === "PUT") { state = decodeVst3State(new Uint8Array(await new Response(options.body).arrayBuffer())); return new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "64" } }); }
     return new Response(encodeVst3State(state));
   }) as typeof fetch;
   const session = new Vst3RemoteSession(info, request);
   expect(await session.save()).toEqual(original);
   await session.load({ component: Uint8Array.of(17, 128), controller: new Uint8Array() });
+  expect(session.latencySamples).toBe(64);
   expect(await session.save()).toEqual(state);
   await session.load(original);
   expect(await session.save()).toEqual(original);
@@ -104,4 +105,13 @@ test("remote VST3 state preserves opaque bytes and rejects incomplete envelopes"
   const corrupt = encoded.slice(); new DataView(corrupt.buffer).setUint32(0, 0xffffffff, true);
   expect(() => decodeVst3State(corrupt)).toThrow("complete state");
   await session.close();
+});
+
+test("VST3 latency rejects missing or malformed reports and closes a failed restore", async () => {
+  for (const value of [null, "", "-1", "1.5", "NaN", "4294967296"]) expect(() => parseVst3Latency(value)).toThrow("invalid audio delay");
+  expect(parseVst3Latency("0")).toBe(0); expect(parseVst3Latency("4294967295")).toBe(4294967295);
+  let closed = false;
+  const session = new Vst3RemoteSession(info, (async (_input, options) => { if (options?.method === "DELETE") closed = true; return new Response(null, { status: 204 }); }) as typeof fetch);
+  await expect(session.load({ component: new Uint8Array(), controller: new Uint8Array() })).rejects.toThrow("invalid audio delay");
+  expect(closed).toBe(true);
 });

@@ -8,7 +8,7 @@ Headers use ASCII with LF. Binary fields use little-endian order. The caller ser
 | --- | --- | --- |
 | `render frames samplePosition tempo quarterPosition playing noteCount parameterCount controlCount\n` | Stereo float32 input, then notes, parameters and controls | `AUDIO byteCount\n` and interleaved stereo float32 output |
 | `save\n` | None | `STATE componentLength controllerLength\n`, then the two opaque byte arrays |
-| `load componentLength controllerLength\n` | Component bytes followed by controller bytes | `OK\n` |
+| `load componentLength controllerLength\n` | Component bytes followed by controller bytes | `OK latencySamples\n` |
 | `close\n` | None | Process exits |
 
 Frames are 1-4096. Positions are caller-owned; sample position is a nonnegative integer, quarter position is finite and tempo is positive. Playing is 0 or 1. Each event count is at most 4096. Event offsets are integers within the current block. Sort each list by offset and retain order at equal offsets. The native host merges notes and expressions in offset order. At equal offsets, Note On precedes expressions and Note Off follows them, so the final gain reaches a releasing voice. Retain order within each of these groups. A failed render returns `ERROR "message"\n`, then the process exits; stderr retains developer diagnostics.
@@ -18,5 +18,7 @@ Each 28-byte note record has five uint32 values: on (0 or 1), frame offset, MIDI
 Each 24-byte control record has four uint32 fields: kind (0 = MIDI, 1 = note volume, 2 = note tuning), frame offset, channel (0-15), and target, then a float64 normalized value (0-1). MIDI targets are controller numbers 0-129, including channel pressure 128 and pitch bend 129. The host resolves their parameter IDs through the plugin's IMidiMapping on event input bus 0. Unassigned ordinary controllers are ignored, as with MIDI. A noncentral pitch bend without a mapping fails explicitly. For note controls, target is a note ID. Standard VST3 volume uses 0.25 for unity gain; tuning uses 0.5 for no change and 1/240 per semitone, in addition to Note On tuning. The host checks INoteExpressionController for the requested channel, continuous support and value range. Unsupported expression fails with a correction message. A plugin's own range governs mapped MIDI pitch bend; note-expression units are fixed by VST3.
 
 Audio values must be finite. The host returns its reported latency without adding a separate clock or applying consumer compensation. The caller supplies only the current framing; there is no legacy reader.
+
+Latency is an unsigned 32-bit frame count. READY reports startup latency; each successful load reports latency after both component and controller state are restored. Use that current value for playback preparation. The host checks latency before and after each render. A later change returns an ERROR correction and closes the process without publishing that audio block; the caller must reopen and prepare the instance before continuing.
 
 State lengths are byte counts and their sum is at most 64 MiB. The TypeScript client enforces a 30-second response timeout. Module scan uses `--scan PATH` and returns one JSON array of `{id,name,vendor,version,category}`. Scan has no audio protocol or musical instance lifecycle.

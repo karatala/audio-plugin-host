@@ -1,4 +1,4 @@
-import { encodeVst3Render, decodeVst3Samples, type Vst3AudioBlock } from "./vst3-audio";
+import { encodeVst3Render, decodeVst3Samples, parseVst3Latency, type Vst3AudioBlock } from "./vst3-audio";
 import { encodeVst3State, decodeVst3State, type Vst3State } from "./vst3-state";
 
 export interface Vst3RemoteSessionInfo { endpoint: string; sessionId: string; latencySamples: number; }
@@ -7,9 +7,10 @@ export class Vst3RemoteSession {
   private closed = false;
   private pending: AbortController | null = null;
   private closing: Promise<void> | null = null;
-  readonly latencySamples: number;
+  private currentLatency: number;
+  get latencySamples() { return this.currentLatency; }
   constructor(private readonly info: Vst3RemoteSessionInfo, private readonly request: typeof fetch = globalThis.fetch.bind(globalThis)) {
-    this.latencySamples = info.latencySamples;
+    this.currentLatency = info.latencySamples;
   }
   async render(block: Vst3AudioBlock) {
     const response = await this.operation("POST", encodeVst3Render(block));
@@ -36,6 +37,7 @@ export class Vst3RemoteSession {
       }
       const output = new Uint8Array(await response.arrayBuffer());
       if (this.closed) throw new Error("The plugin was closed. Reopen it before sending more audio.");
+      if (method === "PUT") this.currentLatency = parseVst3Latency(response.headers.get("X-VST3-Latency-Samples"));
       return output;
     } catch (error) {
       const failure = controller.signal.aborted ? controller.signal.reason : error instanceof TypeError ? new Error("Cannot reach the VST3 audio process. Reopen the plugin in the desktop application and try again.") : error;

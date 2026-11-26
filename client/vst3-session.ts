@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { encodeVst3Render, decodeVst3Samples, type Vst3AudioBlock } from "./vst3-audio";
+import { encodeVst3Render, decodeVst3Samples, parseVst3Latency, type Vst3AudioBlock } from "./vst3-audio";
 export type { Vst3AudioBlock, Vst3NoteEvent, Vst3ParameterEvent } from "./vst3-audio";
 import type { Vst3State } from "./vst3-state";
 export type { Vst3State } from "./vst3-state";
@@ -14,7 +14,9 @@ export class Vst3Session {
   private errors = "";
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
+  private currentLatency = 0;
   readonly ready: Promise<number>;
+  get latencySamples() { return this.currentLatency; }
   constructor(host: string, path: string, classId: string, sampleRate: number) {
     if (!/^[a-f0-9]{32}$/i.test(classId) || !Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) throw new Error("Cannot start the plugin. Select an existing VST3 class and a sample rate such as 48000 Hz.");
     this.child = spawn(host, ["--process", path, classId, String(sampleRate)], { stdio: "pipe", windowsHide: true });
@@ -30,7 +32,8 @@ export class Vst3Session {
       const line = await this.line();
       const matched = /^READY (\d+)$/.exec(line);
       if (!matched) throw new Error("The VST3 host could not start this plugin. Reopen it or select another plugin.");
-      return Number(matched[1]);
+      this.currentLatency = parseVst3Latency(matched[1]);
+      return this.currentLatency;
     });
     void this.ready.catch(() => {});
   }
@@ -88,7 +91,9 @@ export class Vst3Session {
     if (state.component.length + state.controller.length > 64 * 1024 * 1024) return Promise.reject(new Error("Cannot load this plugin state. Select a state smaller than 64 MiB and try again."));
     return this.operation(async () => {
       this.child.stdin.write(`load ${state.component.length} ${state.controller.length}\n`); this.child.stdin.write(state.component); this.child.stdin.write(state.controller);
-      if (await this.line() !== "OK") throw new Error("The plugin rejected its state. Install its matching version and try again.");
+      const matched = /^OK (\d+)$/.exec(await this.line());
+      if (!matched) throw new Error("The plugin rejected its state. Install its matching version and try again.");
+      this.currentLatency = parseVst3Latency(matched[1]);
     });
   }
   dispose() { if (this.closed) return; this.closed = true; this.failure = new Error("The plugin was closed. Reopen it before sending more audio."); this.wake?.(); this.child.kill(); }

@@ -7,6 +7,7 @@
 #include "pluginterfaces/vst/ivstnoteexpression.h"
 #include <cmath>
 #include <map>
+#include <deque>
 
 namespace RachanaAudioTest {
 using namespace Steinberg;
@@ -52,8 +53,13 @@ public:
     }
     tresult PLUGIN_API canProcessSampleSize(int32 size) override { return size == kSample32 ? kResultTrue : kResultFalse; }
     tresult PLUGIN_API setProcessing(TBool) override { return kResultOk; }
-    tresult PLUGIN_API getState(IBStream* state) override { return state->write(&this->gain, sizeof(this->gain), nullptr); }
-    tresult PLUGIN_API setState(IBStream* state) override { return state->read(&this->gain, sizeof(this->gain), nullptr); }
+    uint32 PLUGIN_API getLatencySamples() override { return this->latency; }
+    tresult PLUGIN_API getState(IBStream* state) override { if (state->write(&this->gain, sizeof(this->gain), nullptr) != kResultOk) return kResultFalse; return state->write(&this->latency, sizeof(this->latency), nullptr); }
+    tresult PLUGIN_API setState(IBStream* state) override {
+        uint32 latency = 0;
+        if (state->read(&this->gain, sizeof(this->gain), nullptr) != kResultOk || state->read(&latency, sizeof(latency), nullptr) != kResultOk || latency > 8192) return kResultFalse;
+        this->setLatency(latency); return kResultOk;
+    }
     tresult PLUGIN_API process(ProcessData& data) override {
         int32 nextEvent = 0;
         for (int32 frame = 0; frame < data.numSamples; frame++) {
@@ -64,6 +70,7 @@ public:
                     if (offset != frame) continue;
                     if (queue->getParameterId() == 17) this->gain = static_cast<float>(value);
                     if (queue->getParameterId() == 18) this->bend = (value - 0.5) * 4;
+                    if (queue->getParameterId() == 19) this->setLatency(static_cast<uint32>(value * 128));
                 }
             }
             while (data.inputEvents && nextEvent < data.inputEvents->getEventCount()) {
@@ -86,11 +93,17 @@ public:
                 voice.phase -= std::floor(voice.phase);
                 sample += std::sin(voice.phase * 6.283185307179586) * voice.velocity * voice.gain * this->gain;
             }
-            for (int32 channel = 0; channel < 2; channel++) data.outputs[0].channelBuffers32[channel][frame] = static_cast<float>(this->instrument ? sample : data.inputs[0].channelBuffers32[channel][frame] * this->gain);
+            for (int32 channel = 0; channel < 2; channel++) {
+                this->delayLine.push_back(static_cast<float>(this->instrument ? sample : data.inputs[0].channelBuffers32[channel][frame] * this->gain));
+                data.outputs[0].channelBuffers32[channel][frame] = this->delayLine.front(); this->delayLine.pop_front();
+            }
         }
         data.outputs[0].silenceFlags = 0; return kResultOk;
     }
 private:
+    void setLatency(uint32 latency) { this->latency = latency; this->delayLine.assign(static_cast<size_t>(latency) * 2, 0); }
+    uint32 latency = 0;
+    std::deque<float> delayLine;
     bool instrument;
     float gain = 0.25f;
     double bend = 0;

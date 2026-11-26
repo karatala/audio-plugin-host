@@ -77,7 +77,8 @@ public:
         this->data.processContext = &this->context;
         this->data.processMode = kRealtime;
         this->data.symbolicSampleSize = kSample32;
-        std::cout << "READY " << this->processor->getLatencySamples() << '\n' << std::flush;
+        this->reportedLatency = this->processor->getLatencySamples();
+        std::cout << "READY " << this->reportedLatency << '\n' << std::flush;
     }
 
     ~Plugin() {
@@ -88,6 +89,7 @@ public:
     }
 
     void render(std::istringstream& command) {
+        this->checkLatency();
         uint32_t frames = 0, noteCount = 0, parameterCount = 0, controlCount = 0;
         int64 samplePosition = 0;
         double tempo = 0, quarterPosition = 0;
@@ -168,6 +170,7 @@ public:
         this->context.tempo = tempo;
         this->context.state = ProcessContext::kProjectTimeMusicValid | ProcessContext::kTempoValid | (playing ? ProcessContext::kPlaying : 0);
         if (this->processor->process(this->data) != kResultOk) throw std::runtime_error("The plugin could not process this audio block. Reopen it or select another plugin.");
+        this->checkLatency();
         for (uint32_t idx = 0; idx < frames; idx++) for (int32 channel = 0; channel < 2; channel++) {
             const float value = this->data.outputs[0].channelBuffers32[std::min(channel, this->data.outputs[0].numChannels - 1)][idx];
             if (!std::isfinite(value)) throw std::runtime_error("The plugin returned invalid audio. Stop playback and select another plugin.");
@@ -197,10 +200,13 @@ public:
         if (this->controller) { componentState.rewind(); this->controller->setComponentState(&componentState); }
         bytes.resize(controllerSize); readBytes(bytes.data(), bytes.size()); controllerState.write(bytes.data(), controllerSize, nullptr); controllerState.rewind();
         if (controllerSize && this->controller && this->controller->setState(&controllerState) != kResultOk) throw std::runtime_error("The plugin rejected its controller settings. Install the matching plugin version and try again.");
-        std::cout << "OK\n" << std::flush;
+        this->reportedLatency = this->processor->getLatencySamples();
+        std::cout << "OK " << this->reportedLatency << '\n' << std::flush;
     }
 
 private:
+    void checkLatency() const { if (this->processor->getLatencySamples() != this->reportedLatency) throw std::runtime_error("The VST3 plugin changed its audio delay. Stop playback and reopen the instrument, then try again."); }
+    uint32 reportedLatency = 0;
     HostApplication application;
     VST3::Hosting::Module::Ptr module;
     IPtr<PlugProvider> provider;
