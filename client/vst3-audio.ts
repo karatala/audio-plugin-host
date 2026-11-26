@@ -3,6 +3,13 @@ export interface Vst3ParameterEvent { id: number; offset: number; value: number;
 export interface Vst3ControlEvent { kind: "midi" | "volume" | "tuning"; offset: number; channel: number; target: number; value: number; }
 export interface Vst3AudioBlock { samples: Float32Array; samplePosition: number; quarterPosition: number; tempo: number; playing: boolean; notes?: Vst3NoteEvent[]; parameters?: Vst3ParameterEvent[]; controls?: Vst3ControlEvent[]; }
 export const vst3MaxRenderBytes = 256 + 4096 * 8 + 4096 * 28 + 4096 * 16 + 4096 * 24;
+export const vst3InfiniteTail = 0xffffffff;
+
+export function parseVst3Tail(value: string | null) {
+  const frames = value !== null && /^[0-9]+$/.test(value) ? Number(value) : NaN;
+  if (!Number.isSafeInteger(frames) || frames < 0 || frames > vst3InfiniteTail) throw new Error("The VST3 plugin reported an invalid decay time. Update it or select another plugin.");
+  return frames;
+}
 
 export function parseVst3Latency(value: string | null) {
   const frames = value !== null && /^[0-9]+$/.test(value) ? Number(value) : NaN;

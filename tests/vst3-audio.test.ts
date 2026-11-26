@@ -1,10 +1,15 @@
 import { expect, test } from "bun:test";
-import { decodeVst3Render, decodeVst3Samples, encodeVst3Render, encodeVst3Samples, parseVst3Latency, vst3MaxRenderBytes, type Vst3AudioBlock } from "../client/vst3-audio";
+import { decodeVst3Render, decodeVst3Samples, encodeVst3Render, encodeVst3Samples, parseVst3Latency, parseVst3Tail, vst3MaxRenderBytes, type Vst3AudioBlock } from "../client/vst3-audio";
 import { Vst3RemoteSession } from "../client/vst3-remote-session";
 import { encodeVst3State, decodeVst3State, type Vst3State } from "../client/vst3-state";
 
 const block = (): Vst3AudioBlock => ({ samples: Float32Array.of(-0.5, 0.5, -0, 1, 0.25, -1, 0, 0), samplePosition: 12000, quarterPosition: 3.5, tempo: 93.5, playing: true, notes: [{ on: false, offset: 3, channel: 0, pitch: 69, noteId: 7, velocity: 0 }, { on: true, offset: 1, channel: 0, pitch: 69, noteId: 7, velocity: 0.5 }, { on: true, offset: 1, channel: 1, pitch: 72, noteId: 8, velocity: 0.25 }], parameters: [{ id: 17, offset: 2, value: 0.75 }] });
-const info = { endpoint: "/audio", sessionId: "1".repeat(64), latencySamples: 23 };
+const info = { endpoint: "/audio", sessionId: "1".repeat(64), latencySamples: 23, tailSamples: 0 };
+
+test("VST3 decay reports retain finite and infinite tails and reject invalid values", () => {
+  expect(parseVst3Tail("48000")).toBe(48000); expect(parseVst3Tail("4294967295")).toBe(0xffffffff);
+  for (const value of [null, "-1", "1.5", "4294967296", "NaN"]) expect(() => parseVst3Tail(value)).toThrow("invalid decay time");
+});
 
 test("portable VST3 framing preserves stereo, transport and stable event offsets", () => {
   const source = block(), bytes = encodeVst3Render(source);
@@ -89,7 +94,7 @@ test("remote VST3 state preserves opaque bytes and rejects incomplete envelopes"
   const original = structuredClone(state);
   const request: typeof fetch = (async (_input: RequestInfo | URL, options?: RequestInit) => {
     if (options?.method === "DELETE") return new Response(null, { status: 204 });
-    if (options?.method === "PUT") { state = decodeVst3State(new Uint8Array(await new Response(options.body).arrayBuffer())); return new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "64" } }); }
+    if (options?.method === "PUT") { state = decodeVst3State(new Uint8Array(await new Response(options.body).arrayBuffer())); return new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "64", "X-VST3-Tail-Samples": "48000" } }); }
     return new Response(encodeVst3State(state));
   }) as typeof fetch;
   const session = new Vst3RemoteSession(info, request);

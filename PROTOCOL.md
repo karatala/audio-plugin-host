@@ -1,6 +1,6 @@
 # Pipe protocol
 
-One process serves one instance. Start with `--process PATH CLASS_ID SAMPLE_RATE`. The class ID is 32 hexadecimal characters. Supported sample rates are 8000-192000 Hz. A successful start returns `READY latencySamples\n`.
+One process serves one instance. Start with `--process PATH CLASS_ID SAMPLE_RATE`. The class ID is 32 hexadecimal characters. Supported sample rates are 8000-192000 Hz. A successful start returns `READY latencySamples tailSamples\n`.
 
 Headers use ASCII with LF. Binary fields use little-endian order. The caller serializes requests and consumes the complete reply before the next request. Plugin failure writes a diagnostic to stderr and closes the process. There is no successful reply after failure. The caller owns transport and event time.
 
@@ -8,7 +8,7 @@ Headers use ASCII with LF. Binary fields use little-endian order. The caller ser
 | --- | --- | --- |
 | `render frames samplePosition tempo quarterPosition playing noteCount parameterCount controlCount\n` | Stereo float32 input, then notes, parameters and controls | `AUDIO byteCount\n` and interleaved stereo float32 output |
 | `save\n` | None | `STATE componentLength controllerLength\n`, then the two opaque byte arrays |
-| `load componentLength controllerLength\n` | Component bytes followed by controller bytes | `OK latencySamples\n` |
+| `load componentLength controllerLength\n` | Component bytes followed by controller bytes | `OK latencySamples tailSamples\n` |
 | `close\n` | None | Process exits |
 
 Frames are 1-4096. Positions are caller-owned; sample position is a nonnegative integer, quarter position is finite and tempo is positive. Playing is 0 or 1. Each event count is at most 4096. Event offsets are integers within the current block. Sort each list by offset and retain order at equal offsets. The native host merges notes and expressions in offset order. At equal offsets, Note On precedes expressions and Note Off follows them, so the final gain reaches a releasing voice. Retain order within each of these groups. A failed render returns `ERROR "message"\n`, then the process exits; stderr retains developer diagnostics.
@@ -20,5 +20,7 @@ Each 24-byte control record has four uint32 fields: kind (0 = MIDI, 1 = note vol
 Audio values must be finite. The host returns its reported latency without adding a separate clock or applying consumer compensation. The caller supplies only the current framing; there is no legacy reader.
 
 Latency is an unsigned 32-bit frame count. READY reports startup latency; each successful load reports latency after both component and controller state are restored. Use that current value for playback preparation. The host checks latency before and after each render. A later change returns an ERROR correction and closes the process without publishing that audio block; the caller must reopen and prepare the instance before continuing.
+
+Tail is the unsigned 32-bit getTailSamples report after setup or state restoration: 0 means no decay and 4294967295 means infinite decay. Serial chains sum finite decay times and expose Infinity if any effect reports infinite decay. The consumer owns silence input, end detection and Stop. Tail reports do not advance time or apply compensation. Rebuild the host with clients that use this framing; old READY/OK replies are not accepted.
 
 State lengths are byte counts and their sum is at most 64 MiB. The TypeScript client enforces a 30-second response timeout. Module scan uses `--scan PATH` and returns one JSON array of `{id,name,vendor,version,category}`. Scan has no audio protocol or musical instance lifecycle.

@@ -78,7 +78,7 @@ public:
         this->data.processMode = kRealtime;
         this->data.symbolicSampleSize = kSample32;
         this->reportedLatency = this->processor->getLatencySamples();
-        std::cout << "READY " << this->reportedLatency << '\n' << std::flush;
+        std::cout << "READY " << this->reportedLatency << ' ' << this->processor->getTailSamples() << '\n' << std::flush;
     }
 
     ~Plugin() {
@@ -201,7 +201,7 @@ public:
         bytes.resize(controllerSize); readBytes(bytes.data(), bytes.size()); controllerState.write(bytes.data(), controllerSize, nullptr); controllerState.rewind();
         if (controllerSize && this->controller && this->controller->setState(&controllerState) != kResultOk) throw std::runtime_error("The plugin rejected its controller settings. Install the matching plugin version and try again.");
         this->reportedLatency = this->processor->getLatencySamples();
-        std::cout << "OK " << this->reportedLatency << '\n' << std::flush;
+        std::cout << "OK " << this->reportedLatency << ' ' << this->processor->getTailSamples() << '\n' << std::flush;
     }
 
 private:
