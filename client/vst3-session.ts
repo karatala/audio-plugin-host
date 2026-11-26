@@ -1,8 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-
-export interface Vst3NoteEvent { on: boolean; offset: number; channel: number; pitch: number; noteId: number; velocity: number; }
-export interface Vst3ParameterEvent { id: number; offset: number; value: number; }
-export interface Vst3AudioBlock { samples: Float32Array; samplePosition: number; quarterPosition: number; tempo: number; playing: boolean; notes?: Vst3NoteEvent[]; parameters?: Vst3ParameterEvent[]; }
+import { encodeVst3Render, decodeVst3Samples, type Vst3AudioBlock } from "./vst3-audio";
+export type { Vst3AudioBlock, Vst3NoteEvent, Vst3ParameterEvent } from "./vst3-audio";
 export interface Vst3State { component: Uint8Array; controller: Uint8Array; }
 
 export class Vst3Session {
@@ -65,25 +63,12 @@ export class Vst3Session {
     return operation;
   }
   render(block: Vst3AudioBlock): Promise<Float32Array> {
-    const frames = block.samples.length / 2, notes = block.notes ?? [], parameters = block.parameters ?? [];
-    if (!Number.isInteger(frames) || frames < 1 || frames > 4096 || !Number.isSafeInteger(block.samplePosition) || block.samplePosition < 0 || !Number.isFinite(block.quarterPosition) || !Number.isFinite(block.tempo) || block.tempo <= 0 || notes.length > 4096 || parameters.length > 4096 || block.samples.some(value => !Number.isFinite(value))) return Promise.reject(new Error("Cannot send this audio block. Use 1 to 4096 stereo frames and a positive tempo, for example 120 BPM."));
-    if (notes.some(note => !Number.isInteger(note.offset) || note.offset < 0 || note.offset >= frames || !Number.isInteger(note.channel) || note.channel < 0 || note.channel > 15 || !Number.isInteger(note.pitch) || note.pitch < 0 || note.pitch > 127 || !Number.isInteger(note.noteId) || note.noteId < 0 || note.noteId > 0x7fffffff || !Number.isFinite(note.velocity) || note.velocity < 0 || note.velocity > 1) || parameters.some(parameter => !Number.isInteger(parameter.id) || parameter.id < 0 || parameter.id > 0xffffffff || !Number.isInteger(parameter.offset) || parameter.offset < 0 || parameter.offset >= frames || !Number.isFinite(parameter.value) || parameter.value < 0 || parameter.value > 1)) return Promise.reject(new Error("Cannot send plugin notes or parameters. Use valid MIDI notes and normalized values from 0 to 1, for example 0.5."));
-    const data = Buffer.alloc(block.samples.byteLength + notes.length * 24 + parameters.length * 16);
-    let position = 0;
-    for (const sample of block.samples) { data.writeFloatLE(sample, position); position += 4; }
-    for (const note of [...notes].sort((left, right) => left.offset - right.offset)) {
-      for (const value of [note.on ? 1 : 0, note.offset, note.channel, note.pitch, note.noteId]) { data.writeUInt32LE(value, position); position += 4; }
-      data.writeFloatLE(note.velocity, position); position += 4;
-    }
-    for (const parameter of [...parameters].sort((left, right) => left.offset - right.offset)) { data.writeUInt32LE(parameter.id, position); data.writeUInt32LE(parameter.offset, position + 4); data.writeDoubleLE(parameter.value, position + 8); position += 16; }
+    let data: Uint8Array;
+    try { data = encodeVst3Render(block); } catch (error) { return Promise.reject(error); }
     return this.operation(async () => {
-      this.child.stdin.write(`render ${frames} ${block.samplePosition} ${block.tempo} ${block.quarterPosition} ${block.playing ? 1 : 0} ${notes.length} ${parameters.length}\n`);
       this.child.stdin.write(data);
       if (await this.line() !== `AUDIO ${block.samples.byteLength}`) throw new Error("The plugin returned an incomplete audio block. Reopen it and try again.");
-      const bytes = await this.bytes(block.samples.byteLength), view = new DataView(bytes.buffer);
-      const output = new Float32Array(block.samples.length);
-      for (let idx = 0; idx < output.length; idx++) { output[idx] = view.getFloat32(idx * 4, true); if (!Number.isFinite(output[idx])) throw new Error("The plugin returned invalid audio. Stop playback and select another plugin."); }
-      return output;
+      return decodeVst3Samples(await this.bytes(block.samples.byteLength), block.samples.length);
     });
   }
   save(): Promise<Vst3State> {

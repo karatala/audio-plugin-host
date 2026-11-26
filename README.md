@@ -21,6 +21,10 @@ The test fixture is Windows-only. macOS/Linux host sources are configured but ne
 - `client/vst3-plugin.ts` defines module-class metadata and validation.
 - `client/vst3-probe.ts` inspects one module in a bounded separate process. Folder selection, recursion, caching and duplicate policy belong to the consumer.
 - `client/vst3-session.ts` owns one audio process, binary requests, response limits and disposal.
+- `client/vst3-audio.ts` provides browser-safe binary render framing shared with the pipe client.
+- `client/vst3-remote-session.ts` sends those packets to a consumer-owned HTTP endpoint. The consumer supplies an opaque session capability and reported latency. Only one block may be pending. Close cancels pending audio and sends DELETE; page/application cleanup also belongs to the consumer. The connection has no score clock or output device.
+
+Run `bun test tests/vst3-audio.test.ts` for portable framing and controlled HTTP lifecycle checks without a native build. The HTTP adapter uses POST with `application/octet-stream` and `Authorization: Bearer <sessionId>`, receives raw little-endian stereo float32, and uses the same endpoint and capability with DELETE to close. The consumer chooses the endpoint and authorizes session creation.
 
 `audio-plugin-host --scan PATH` returns audio classes as JSON without creating every audio instance. `--process PATH CLASS_ID SAMPLE_RATE` creates one instance, then accepts blocks over stdin and returns audio/state on stdout. SDK diagnostics go to stderr. The current adapter accepts float32 mono/stereo outputs, up to 4096 frames per block, sample-offset notes and normalized parameters, sample/quarter-note positions, tempo and playing state. Component/controller state uses opaque bytes. The client has a 30-second response bound and a 64 MiB combined state bound. See PROTOCOL.md for the exact framing.
 

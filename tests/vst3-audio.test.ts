@@ -1,0 +1,68 @@
+import { expect, test } from "bun:test";
+import { decodeVst3Render, decodeVst3Samples, encodeVst3Render, encodeVst3Samples, vst3MaxRenderBytes, type Vst3AudioBlock } from "../client/vst3-audio";
+import { Vst3RemoteSession } from "../client/vst3-remote-session";
+
+const block = (): Vst3AudioBlock => ({ samples: Float32Array.of(-0.5, 0.5, -0, 1, 0.25, -1, 0, 0), samplePosition: 12000, quarterPosition: 3.5, tempo: 93.5, playing: true, notes: [{ on: false, offset: 3, channel: 0, pitch: 69, noteId: 7, velocity: 0 }, { on: true, offset: 1, channel: 0, pitch: 69, noteId: 7, velocity: 0.5 }, { on: true, offset: 1, channel: 1, pitch: 72, noteId: 8, velocity: 0.25 }], parameters: [{ id: 17, offset: 2, value: 0.75 }] });
+const info = { endpoint: "/audio", sessionId: "1".repeat(64), latencySamples: 23 };
+
+test("portable VST3 framing preserves stereo, transport and stable event offsets", () => {
+  const source = block(), bytes = encodeVst3Render(source);
+  const padded = new Uint8Array(bytes.length + 7); padded.set(bytes, 3);
+  const decoded = decodeVst3Render(padded.subarray(3, 3 + bytes.length));
+  expect(decoded).toEqual({ ...source, notes: [source.notes![1], source.notes![2], source.notes![0]] });
+  expect(source.notes![0].offset).toBe(3);
+  expect(Object.is(decoded.samples[2], -0)).toBe(true);
+  expect(decodeVst3Samples(encodeVst3Samples(source.samples), source.samples.length)).toEqual(source.samples);
+});
+
+test("portable VST3 framing rejects malformed counts, audio and incomplete payloads", () => {
+  const bytes = encodeVst3Render(block());
+  expect(() => decodeVst3Render(bytes.subarray(0, bytes.length - 1))).toThrow("complete block");
+  expect(() => decodeVst3Render(new TextEncoder().encode("render 4097 0 120 0 1 0 0\n"))).toThrow("complete block");
+  expect(() => decodeVst3Render(new Uint8Array(vst3MaxRenderBytes + 1))).toThrow("complete block");
+  expect(() => encodeVst3Render({ ...block(), samplePosition: -1 })).toThrow("stereo frames");
+  expect(() => encodeVst3Render({ ...block(), notes: [{ ...block().notes![0], offset: 4 }] })).toThrow("valid MIDI");
+  expect(() => decodeVst3Samples(encodeVst3Samples(block().samples), 1)).toThrow("incomplete");
+  const invalid = new Uint8Array(8); new DataView(invalid.buffer).setFloat32(0, NaN, true);
+  expect(() => decodeVst3Samples(invalid, 2)).toThrow("invalid audio");
+});
+
+test("remote VST3 session allows one pending block and rejects a late reply after close", async () => {
+  let finish: ((response: Response) => void) | undefined;
+  const requests: RequestInit[] = [];
+  const request: typeof fetch = (async (_input: RequestInfo | URL, options?: RequestInit) => {
+    requests.push(options!);
+    if (options?.method === "DELETE") return new Response(null, { status: 204 });
+    return new Promise<Response>(resolve => { finish = resolve; });
+  }) as typeof fetch;
+  const session = new Vst3RemoteSession(info, request);
+  const pending = session.render(block());
+  await expect(session.render(block())).rejects.toThrow("still pending");
+  await session.close();
+  finish!(new Response(encodeVst3Samples(block().samples)));
+  await expect(pending).rejects.toThrow("closed");
+  expect(requests.map(options => options.method)).toEqual(["POST", "DELETE"]);
+  expect(requests[0].signal!.aborted).toBe(true);
+  expect(requests[0].headers).toMatchObject({ Authorization: `Bearer ${info.sessionId}` });
+  await session.close();
+  expect(requests.length).toBe(2);
+});
+
+test("remote VST3 session returns exact PCM and closes after invalid audio", async () => {
+  let invalid = false;
+  const methods: string[] = [];
+  const request: typeof fetch = (async (_input: RequestInfo | URL, options?: RequestInit) => {
+    methods.push(options!.method!);
+    if (options?.method === "DELETE") return new Response(null, { status: 204 });
+    const decoded = decodeVst3Render(new Uint8Array(await new Response(options!.body).arrayBuffer()));
+    const bytes = encodeVst3Samples(decoded.samples);
+    if (invalid) new DataView(bytes.buffer).setFloat32(0, Infinity, true);
+    return new Response(bytes);
+  }) as typeof fetch;
+  const session = new Vst3RemoteSession(info, request);
+  expect(session.latencySamples).toBe(23);
+  expect(await session.render(block())).toEqual(block().samples);
+  invalid = true;
+  await expect(session.render(block())).rejects.toThrow("invalid audio");
+  expect(methods).toEqual(["POST", "POST", "DELETE"]);
+});
