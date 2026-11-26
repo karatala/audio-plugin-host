@@ -16,6 +16,8 @@
 - Work on branch `dev`. Consumers pin a commit through their Git submodule. Do not push without an explicit user request.
 - Preserve the existing repository LICENSE. Keep upstream notices and licenses separate and unchanged.
 - The caller owns transport, event timing, routes, project data and output devices. The host advances only by the requested frames.
+- Render packets include Note On cent tuning and separate normalized MIDI/volume/tuning controls. IMidiMapping resolves current MIDI assignments on bus 0; ignore unmapped ordinary CC and reject a noncentral unmapped pitch bend. Validate continuous note expressions and ranges through INoteExpressionController. Preserve note IDs and merge event offsets stably; same-offset expressions follow Note On and precede Note Off to retain the final fade value. Keep the current framing only, without legacy parsing.
+- Render failures return an ERROR JSON-string line before process exit. The pipe client and consumer HTTP adapter retain that correction message, separate from stderr diagnostics. PROTOCOL.md owns exact field sizes and VST3 value units.
 - `vst3-audio.ts` shares the exact render framing between the pipe and browser connection. `vst3-remote-session.ts` takes a caller-supplied endpoint/session capability, allows one pending audio block and cancels it on close. The consumer owns endpoint authorization, class lookup and process disposal on page/application changes. Report latency without applying compensation in the client.
 - `vst3-state.ts` owns the browser-safe opaque component/controller state type and framing: two uint32 little-endian lengths, then exact bytes, with a combined 64 MiB limit. The remote session uses GET to save and PUT to load on the same authenticated endpoint. State and rendering share one pending-operation guard; no score or preset-file schema belongs here.
 - Keep OS/user folder policy, settings storage and UI in the consumer.
@@ -28,6 +30,7 @@
 
 - README.md lists the focused CMake and Bun commands. The current native fixture is Windows-only; other platforms need their own build and device checks.
 - Pipe checks cover actual loading, stereo PCM, note/parameter offsets, state restore and failed requests. They do not measure device audio or latency.
+- Native expression cases compare mapped CC/pitch and independent note volume/tuning with separate reference renders and reject an unsupported expression. Rebuild the host and fixture together before those checks.
 - `tests/vst3-audio.test.ts` checks portable packet validation, stable offsets, exact float32 stereo, concurrent-request rejection and late-reply cancellation with controlled HTTP responses. These checks need no native build.
 
 ## Child DOX Index

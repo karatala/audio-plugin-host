@@ -10,10 +10,26 @@ test("portable VST3 framing preserves stereo, transport and stable event offsets
   const source = block(), bytes = encodeVst3Render(source);
   const padded = new Uint8Array(bytes.length + 7); padded.set(bytes, 3);
   const decoded = decodeVst3Render(padded.subarray(3, 3 + bytes.length));
-  expect(decoded).toEqual({ ...source, notes: [source.notes![1], source.notes![2], source.notes![0]] });
+  expect(decoded).toEqual({ ...source, notes: [source.notes![1], source.notes![2], source.notes![0]], controls: [] });
   expect(source.notes![0].offset).toBe(3);
   expect(Object.is(decoded.samples[2], -0)).toBe(true);
   expect(decodeVst3Samples(encodeVst3Samples(source.samples), source.samples.length)).toEqual(source.samples);
+});
+
+test("portable expression framing preserves tuning, CC and note identity and rejects invalid values", () => {
+  const source: Vst3AudioBlock = { ...block(), notes: [{ ...block().notes![1], tuning: -12.5 }], controls: [{ kind: "midi", offset: 3, channel: 1, target: 129, value: 0.75 }, { kind: "tuning", offset: 1, channel: 0, target: 7, value: 0.6 }, { kind: "volume", offset: 1, channel: 0, target: 7, value: 0.125 }] };
+  const decoded = decodeVst3Render(encodeVst3Render(source));
+  expect(decoded).toEqual({ ...source, controls: [source.controls![1], source.controls![2], source.controls![0]] });
+  for (const control of [{ ...source.controls![0], value: NaN }, { ...source.controls![0], target: 130 }, { ...source.controls![1], offset: 4 }, { ...source.controls![1], channel: 16 }, { ...source.controls![2], value: 1.1 }]) expect(() => encodeVst3Render({ ...source, controls: [control] })).toThrow("plugin expression");
+  expect(() => encodeVst3Render({ ...source, notes: [{ ...source.notes![0], tuning: Infinity }] })).toThrow("plugin tuning");
+});
+
+test("remote expression rejection retains the host correction message and closes its session", async () => {
+  const message = "This VST3 plugin cannot play per-note fades. Select a plugin with Note Expression volume support or use a sample instrument.";
+  let closed = false;
+  const session = new Vst3RemoteSession(info, (async (_input, options) => { if (options?.method === "DELETE") { closed = true; return new Response(null, { status: 204 }); } return Response.json({ error: message }, { status: 502 }); }) as typeof fetch);
+  await expect(session.render(block())).rejects.toThrow(message);
+  expect(closed).toBe(true);
 });
 
 test("portable VST3 framing rejects malformed counts, audio and incomplete payloads", () => {

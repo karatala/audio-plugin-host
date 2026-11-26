@@ -4,8 +4,9 @@
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
-#include <array>
+#include "pluginterfaces/vst/ivstnoteexpression.h"
 #include <cmath>
+#include <map>
 
 namespace RachanaAudioTest {
 using namespace Steinberg;
@@ -14,9 +15,27 @@ const FUID instrumentId(0x52414348, 0x414E4154, 0x45535449, 0x4E535452);
 const FUID effectId(0x52414348, 0x414E4154, 0x45535445, 0x46464543);
 const FUID controllerId(0x52414348, 0x414E4154, 0x45535443, 0x4F4E5452);
 
-class FixtureController final : public EditController {
+class FixtureController final : public EditController, public IMidiMapping, public INoteExpressionController {
 public:
     static FUnknown* create(void*) { return static_cast<IEditController*>(new FixtureController()); }
+    tresult PLUGIN_API getMidiControllerAssignment(int32 bus, int16 channel, CtrlNumber controller, ParamID& parameter) override {
+        if (bus != 0 || channel != 0 || (controller != 1 && controller != 129)) return kResultFalse;
+        parameter = controller == 1 ? 17 : 18; return kResultOk;
+    }
+    int32 PLUGIN_API getNoteExpressionCount(int32 bus, int16 channel) override { return bus == 0 && channel == 0 ? 2 : 0; }
+    tresult PLUGIN_API getNoteExpressionInfo(int32 bus, int16 channel, int32 index, NoteExpressionTypeInfo& info) override {
+        if (bus != 0 || channel != 0 || index < 0 || index > 1) return kResultFalse;
+        info = {}; info.typeId = index == 0 ? kVolumeTypeID : kTuningTypeID;
+        info.valueDesc = { index == 0 ? 0.25 : 0.5, 0, 1, 0 }; return kResultOk;
+    }
+    tresult PLUGIN_API getNoteExpressionStringByValue(int32, int16, NoteExpressionTypeID, NoteExpressionValue, String128) override { return kNotImplemented; }
+    tresult PLUGIN_API getNoteExpressionValueByString(int32, int16, NoteExpressionTypeID, const TChar*, NoteExpressionValue&) override { return kNotImplemented; }
+    OBJ_METHODS(FixtureController, EditController)
+    DEFINE_INTERFACES
+        DEF_INTERFACE(IMidiMapping)
+        DEF_INTERFACE(INoteExpressionController)
+    END_DEFINE_INTERFACES(EditController)
+    REFCOUNT_METHODS(EditController)
 };
 
 class Fixture final : public AudioEffect {
@@ -37,27 +56,35 @@ public:
     tresult PLUGIN_API setState(IBStream* state) override { return state->read(&this->gain, sizeof(this->gain), nullptr); }
     tresult PLUGIN_API process(ProcessData& data) override {
         int32 nextEvent = 0;
-        IParamValueQueue* gainChanges = nullptr;
-        if (data.inputParameterChanges) for (int32 idx = 0; idx < data.inputParameterChanges->getParameterCount(); idx++) { auto* queue = data.inputParameterChanges->getParameterData(idx); if (queue->getParameterId() == 17) gainChanges = queue; }
-        int32 nextPoint = 0;
         for (int32 frame = 0; frame < data.numSamples; frame++) {
-            while (gainChanges && nextPoint < gainChanges->getPointCount()) {
-                int32 offset = 0; ParamValue value = 0; gainChanges->getPoint(nextPoint, offset, value);
-                if (offset > frame) break;
-                this->gain = static_cast<float>(value); nextPoint++;
+            if (data.inputParameterChanges) for (int32 idx = 0; idx < data.inputParameterChanges->getParameterCount(); idx++) {
+                auto* queue = data.inputParameterChanges->getParameterData(idx);
+                for (int32 point = 0; point < queue->getPointCount(); point++) {
+                    int32 offset = 0; ParamValue value = 0; queue->getPoint(point, offset, value);
+                    if (offset != frame) continue;
+                    if (queue->getParameterId() == 17) this->gain = static_cast<float>(value);
+                    if (queue->getParameterId() == 18) this->bend = (value - 0.5) * 4;
+                }
             }
             while (data.inputEvents && nextEvent < data.inputEvents->getEventCount()) {
                 Event event {}; data.inputEvents->getEvent(nextEvent, event);
                 if (event.sampleOffset > frame) break;
                 nextEvent++;
-                if (event.type == Event::kNoteOnEvent) this->velocities[event.noteOn.pitch] = event.noteOn.velocity;
-                if (event.type == Event::kNoteOffEvent) this->velocities[event.noteOff.pitch] = 0;
+                if (event.type == Event::kNoteOnEvent) this->voices[event.noteOn.noteId] = { event.noteOn.pitch, 0, event.noteOn.velocity, 1, event.noteOn.tuning / 100.0, 0 };
+                if (event.type == Event::kNoteOffEvent) this->voices.erase(event.noteOff.noteId);
+                if (event.type == Event::kNoteExpressionValueEvent) {
+                    const auto voice = this->voices.find(event.noteExpressionValue.noteId);
+                    if (voice == this->voices.end()) continue;
+                    if (event.noteExpressionValue.typeId == kVolumeTypeID) voice->second.gain = event.noteExpressionValue.value * 4;
+                    if (event.noteExpressionValue.typeId == kTuningTypeID) voice->second.expression = (event.noteExpressionValue.value - 0.5) * 240;
+                }
             }
             double sample = 0;
-            if (this->instrument) for (int32 pitch = 0; pitch < 128; pitch++) if (this->velocities[pitch]) {
-                this->phases[pitch] += 440.0 * std::pow(2.0, (pitch - 69) / 12.0) / this->processSetup.sampleRate;
-                this->phases[pitch] -= std::floor(this->phases[pitch]);
-                sample += std::sin(this->phases[pitch] * 6.283185307179586) * this->velocities[pitch] * this->gain;
+            if (this->instrument) for (auto& entry : this->voices) {
+                auto& voice = entry.second;
+                voice.phase += 440.0 * std::pow(2.0, (voice.pitch - 69 + voice.tuning + voice.expression + this->bend) / 12.0) / this->processSetup.sampleRate;
+                voice.phase -= std::floor(voice.phase);
+                sample += std::sin(voice.phase * 6.283185307179586) * voice.velocity * voice.gain * this->gain;
             }
             for (int32 channel = 0; channel < 2; channel++) data.outputs[0].channelBuffers32[channel][frame] = static_cast<float>(this->instrument ? sample : data.inputs[0].channelBuffers32[channel][frame] * this->gain);
         }
@@ -66,8 +93,9 @@ public:
 private:
     bool instrument;
     float gain = 0.25f;
-    std::array<double, 128> phases {};
-    std::array<float, 128> velocities {};
+    double bend = 0;
+    struct Voice { int16 pitch; double phase; float velocity; double gain; double tuning; double expression; };
+    std::map<int32, Voice> voices;
 };
 }
 

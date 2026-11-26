@@ -30,7 +30,10 @@ export class Vst3RemoteSession {
     const timeout = setTimeout(() => controller.abort(new Error("The VST3 plugin did not respond within 30 seconds. Reopen it or select another plugin.")), 30000);
     try {
       const response = await this.request(this.info.endpoint, { method, headers: { Authorization: `Bearer ${this.info.sessionId}`, "Content-Type": "application/octet-stream" }, body: bytes, signal: controller.signal, cache: "no-store" });
-      if (!response.ok) throw new Error(method === "PUT" ? "Cannot restore this VST3 preset. Install the matching plugin version or choose another preset." : method === "GET" ? "Cannot save this VST3 preset. Keep the project open, reopen the plugin and try again." : "Cannot process audio with this VST3 plugin. Reopen it or select another plugin.");
+      if (!response.ok) {
+        if (response.status === 502 && response.headers.get("Content-Type")?.includes("application/json")) { const detail: unknown = await response.json(); if (detail && typeof detail === "object" && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) throw new Error(detail.error); }
+        throw new Error(method === "PUT" ? "Cannot restore this VST3 preset. Install the matching plugin version or choose another preset." : method === "GET" ? "Cannot save this VST3 preset. Keep the project open, reopen the plugin and try again." : "Cannot process audio with this VST3 plugin. Reopen it or select another plugin.");
+      }
       const output = new Uint8Array(await response.arrayBuffer());
       if (this.closed) throw new Error("The plugin was closed. Reopen it before sending more audio.");
       return output;

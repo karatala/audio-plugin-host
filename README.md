@@ -32,4 +32,4 @@ GET on that endpoint saves opaque plugin state; PUT restores it and returns an e
 
 ## Current scope
 
-The initial native fixture checks module discovery, stereo processing, note and parameter offsets, state restore and invalid requests. Native plugin windows, richer event handling and latency compensation remain open. Project integration belongs to consumers. Rachana keeps folder settings, track assignments and shared transport in its own repository.
+The native fixture checks module discovery, stereo processing, note and parameter offsets, state restore and invalid requests. MIDI controls resolve through IMidiMapping. Note On tuning and per-note volume/tuning use the standard VST3 units; unsupported continuous expressions fail explicitly. Portable tests cover the framing and preserved HTTP error messages. New native expression checks require rebuilding the host and fixture before running them. Native plugin windows, other expression types and latency compensation remain open. Project integration belongs to consumers. Rachana keeps folder settings, track assignments and shared transport in its own repository.

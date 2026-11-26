@@ -4,6 +4,8 @@ export type { Vst3AudioBlock, Vst3NoteEvent, Vst3ParameterEvent } from "./vst3-a
 import type { Vst3State } from "./vst3-state";
 export type { Vst3State } from "./vst3-state";
 
+export class Vst3RenderError extends Error {}
+
 export class Vst3Session {
   private readonly child: ChildProcessWithoutNullStreams;
   private buffer = Buffer.alloc(0);
@@ -68,7 +70,9 @@ export class Vst3Session {
     try { data = encodeVst3Render(block); } catch (error) { return Promise.reject(error); }
     return this.operation(async () => {
       this.child.stdin.write(data);
-      if (await this.line() !== `AUDIO ${block.samples.byteLength}`) throw new Error("The plugin returned an incomplete audio block. Reopen it and try again.");
+      const reply = await this.line();
+      if (reply.startsWith("ERROR ")) { const detail: unknown = JSON.parse(reply.slice(6)); if (typeof detail === "string") throw new Vst3RenderError(detail); }
+      if (reply !== `AUDIO ${block.samples.byteLength}`) throw new Error("The plugin returned an incomplete audio block. Reopen it and try again.");
       return decodeVst3Samples(await this.bytes(block.samples.byteLength), block.samples.length);
     });
   }

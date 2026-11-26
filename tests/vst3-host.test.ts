@@ -10,6 +10,25 @@ const instrumentId = "52414348414E4154455354494E535452";
 const effectId = "52414348414E41544553544546464543";
 const block = (samples: Float32Array) => ({ samples, samplePosition: 0, quarterPosition: 0, tempo: 120, playing: true });
 
+nativeTest("native VST3 maps MIDI and applies expressions to independent notes at their offsets", async () => {
+  const session = new Vst3Session(host, plugin, instrumentId, 48000), first = new Vst3Session(host, plugin, instrumentId, 48000), second = new Vst3Session(host, plugin, instrumentId, 48000);
+  try {
+    await Promise.all([session.ready, first.ready, second.ready]);
+    const firstReference = await first.render({ ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 72, noteId: 1, velocity: 1, tuning: 25 }] });
+    const secondReference = await second.render({ ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 65, noteId: 1, velocity: 1 }] });
+    const samples = await session.render({ ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 7, velocity: 1, tuning: 25 }, { on: true, offset: 0, channel: 0, pitch: 64, noteId: 8, velocity: 1 }, { on: false, offset: 96, channel: 0, pitch: 64, noteId: 8, velocity: 0 }], controls: [{ kind: "midi", offset: 0, channel: 0, target: 1, value: 0.5 }, { kind: "midi", offset: 0, channel: 0, target: 129, value: 0.75 }, { kind: "tuning", offset: 0, channel: 0, target: 7, value: 0.5 + 2 / 240 }, { kind: "volume", offset: 32, channel: 0, target: 7, value: 0 }] });
+    for (let idx = 0; idx < samples.length; idx++) expect(samples[idx]).toBeCloseTo(2 * ((idx < 64 ? firstReference[idx] : 0) + (idx < 192 ? secondReference[idx] : 0)), 6);
+  } finally { session.dispose(); first.dispose(); second.dispose(); }
+});
+
+nativeTest("native VST3 reports unsupported expression instead of processing it silently", async () => {
+  const session = new Vst3Session(host, plugin, instrumentId, 48000);
+  try {
+    await session.ready;
+    await expect(session.render({ ...block(new Float32Array(128)), controls: [{ kind: "volume", offset: 0, channel: 1, target: 7, value: 0 }] })).rejects.toThrow("Note Expression volume support");
+  } finally { session.dispose(); }
+});
+
 nativeTest("native VST3 host discovers instrument and effect classes without starting audio", async () => {
   const classes = await probeVst3Plugin(host, plugin);
   expect(classes.map(entry => entry.id)).toEqual([instrumentId, effectId]);

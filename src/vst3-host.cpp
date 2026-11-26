@@ -8,6 +8,7 @@
 #include "public.sdk/source/vst/utility/stringconvert.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/vst/ivstnoteexpression.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -87,11 +88,11 @@ public:
     }
 
     void render(std::istringstream& command) {
-        uint32_t frames = 0, noteCount = 0, parameterCount = 0;
+        uint32_t frames = 0, noteCount = 0, parameterCount = 0, controlCount = 0;
         int64 samplePosition = 0;
         double tempo = 0, quarterPosition = 0;
         int playing = 0;
-        if (!(command >> frames >> samplePosition >> tempo >> quarterPosition >> playing >> noteCount >> parameterCount) || frames < 1 || frames > 4096 || samplePosition < 0 || !std::isfinite(tempo) || tempo <= 0 || !std::isfinite(quarterPosition) || noteCount > 4096 || parameterCount > 4096 || (playing != 0 && playing != 1)) throw std::runtime_error("Cannot read the audio block. Reopen the plugin and try again.");
+        if (!(command >> frames >> samplePosition >> tempo >> quarterPosition >> playing >> noteCount >> parameterCount >> controlCount) || frames < 1 || frames > 4096 || samplePosition < 0 || !std::isfinite(tempo) || tempo <= 0 || !std::isfinite(quarterPosition) || noteCount > 4096 || parameterCount > 4096 || controlCount > 4096 || (playing != 0 && playing != 1)) throw std::runtime_error("Cannot read the audio block. Reopen the plugin and try again.");
         std::vector<float> samples(frames * 2);
         readBytes(samples.data(), samples.size() * sizeof(float));
         for (const auto direction : { kInput, kOutput }) {
@@ -107,16 +108,18 @@ public:
         }
         this->events.clear();
         this->parameters.clearQueue();
+        std::vector<Event> inputEvents;
+        inputEvents.reserve(noteCount + controlCount);
         for (uint32_t idx = 0; idx < noteCount; idx++) {
-            uint32_t fields[5]; float velocity = 0;
-            readBytes(fields, sizeof(fields)); readBytes(&velocity, sizeof(velocity));
-            if (fields[0] > 1 || fields[1] >= frames || fields[2] > 15 || fields[3] > 127 || fields[4] > 0x7fffffff || !std::isfinite(velocity) || velocity < 0 || velocity > 1) throw std::runtime_error("Cannot read the plugin note. Reopen the plugin and try again.");
+            uint32_t fields[5]; float velocity = 0, tuning = 0;
+            readBytes(fields, sizeof(fields)); readBytes(&velocity, sizeof(velocity)); readBytes(&tuning, sizeof(tuning));
+            if (fields[0] > 1 || fields[1] >= frames || fields[2] > 15 || fields[3] > 127 || fields[4] > 0x7fffffff || !std::isfinite(velocity) || velocity < 0 || velocity > 1 || !std::isfinite(tuning) || std::abs(tuning) > 12000) throw std::runtime_error("Cannot read the plugin note. Reopen the plugin and try again.");
             Event event {};
             event.sampleOffset = static_cast<int32>(fields[1]);
             event.type = fields[0] ? Event::kNoteOnEvent : Event::kNoteOffEvent;
-            if (fields[0]) event.noteOn = { static_cast<int16>(fields[2]), static_cast<int16>(fields[3]), 0, velocity, 0, static_cast<int32>(fields[4]) };
-            else event.noteOff = { static_cast<int16>(fields[2]), static_cast<int16>(fields[3]), velocity, static_cast<int32>(fields[4]), 0 };
-            if (this->events.addEvent(event) != kResultOk) throw std::runtime_error("Too many plugin notes in one audio block. Reduce the notes in this passage and try again.");
+            if (fields[0]) event.noteOn = { static_cast<int16>(fields[2]), static_cast<int16>(fields[3]), tuning, velocity, 0, static_cast<int32>(fields[4]) };
+            else event.noteOff = { static_cast<int16>(fields[2]), static_cast<int16>(fields[3]), velocity, static_cast<int32>(fields[4]), tuning };
+            inputEvents.push_back(event);
         }
         for (uint32_t idx = 0; idx < parameterCount; idx++) {
             uint32_t fields[2]; double value = 0;
@@ -125,6 +128,39 @@ public:
             int32 queueIndex = 0, pointIndex = 0;
             this->parameters.addParameterData(fields[0], queueIndex)->addPoint(fields[1], value, pointIndex);
         }
+        for (uint32_t idx = 0; idx < controlCount; idx++) {
+            uint32_t fields[4]; double value = 0;
+            readBytes(fields, sizeof(fields)); readBytes(&value, sizeof(value));
+            if (fields[0] > 2 || fields[1] >= frames || fields[2] > 15 || fields[3] > (fields[0] == 0 ? 129u : 0x7fffffffu) || !std::isfinite(value) || value < 0 || value > 1) throw std::runtime_error("Cannot read plugin expression. Use a value from 0 to 1, for example 0.5, and try again.");
+            if (fields[0] == 0) {
+                const auto mapping = U::cast<IMidiMapping>(this->controller);
+                ParamID parameter = 0;
+                if (mapping && mapping->getMidiControllerAssignment(0, static_cast<int16>(fields[2]), static_cast<CtrlNumber>(fields[3]), parameter) == kResultOk) {
+                    int32 queueIndex = 0, pointIndex = 0;
+                    this->parameters.addParameterData(parameter, queueIndex)->addPoint(fields[1], value, pointIndex);
+                } else if (fields[3] == 129 && value != 0.5) throw std::runtime_error("This VST3 plugin cannot play pitch bends. Select a plugin with MIDI pitch-bend support or use a sample instrument.");
+                continue;
+            }
+            const auto expression = U::cast<INoteExpressionController>(this->controller);
+            const NoteExpressionTypeID type = fields[0] == 1 ? kVolumeTypeID : kTuningTypeID;
+            bool supported = false;
+            if (expression) for (int32 typeIdx = 0; typeIdx < expression->getNoteExpressionCount(0, static_cast<int16>(fields[2])); typeIdx++) {
+                NoteExpressionTypeInfo info {};
+                if (expression->getNoteExpressionInfo(0, static_cast<int16>(fields[2]), typeIdx, info) == kResultOk && info.typeId == type && !(info.flags & NoteExpressionTypeInfo::kIsOneShot) && info.valueDesc.stepCount == 0 && value >= info.valueDesc.minimum && value <= info.valueDesc.maximum) { supported = true; break; }
+            }
+            if (!supported) throw std::runtime_error(type == kVolumeTypeID ? "This VST3 plugin cannot play per-note fades. Select a plugin with Note Expression volume support or use a sample instrument." : "This VST3 plugin cannot change the pitch of individual notes. Select a plugin with Note Expression tuning support or use a sample instrument.");
+            Event event {};
+            event.sampleOffset = static_cast<int32>(fields[1]); event.type = Event::kNoteExpressionValueEvent;
+            event.noteExpressionValue = { type, static_cast<int32>(fields[3]), value };
+            inputEvents.push_back(event);
+        }
+        std::stable_sort(inputEvents.begin(), inputEvents.end(), [](const Event& first, const Event& second) {
+            if (first.sampleOffset != second.sampleOffset) return first.sampleOffset < second.sampleOffset;
+            const int firstRank = first.type == Event::kNoteOnEvent ? 0 : first.type == Event::kNoteOffEvent ? 2 : 1;
+            const int secondRank = second.type == Event::kNoteOnEvent ? 0 : second.type == Event::kNoteOffEvent ? 2 : 1;
+            return firstRank < secondRank;
+        });
+        for (auto& event : inputEvents) if (this->events.addEvent(event) != kResultOk) throw std::runtime_error("Too many plugin notes in one audio block. Reduce the notes in this passage and try again.");
         this->data.numSamples = static_cast<int32>(frames);
         this->context.sampleRate = this->sampleRate;
         this->context.projectTimeSamples = samplePosition;
@@ -172,7 +208,7 @@ private:
     IPtr<IEditController> controller;
     IPtr<IAudioProcessor> processor;
     HostProcessData data;
-    EventList events { 4096 };
+    EventList events { 8192 };
     ParameterChanges parameters;
     ProcessContext context {};
     double sampleRate;
@@ -203,7 +239,10 @@ int run(const std::vector<std::string>& arguments) {
         if (line.size() > 256) throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
         std::istringstream command(line); command.imbue(std::locale::classic());
         std::string operation; command >> operation;
-        if (operation == "render") plugin.render(command);
+        if (operation == "render") {
+            try { plugin.render(command); }
+            catch (const std::exception& error) { std::cout << "ERROR " << jsonString(error.what()) << '\n' << std::flush; throw; }
+        }
         else if (operation == "save") plugin.save();
         else if (operation == "load") plugin.load(command);
         else if (operation == "close") return 0;
