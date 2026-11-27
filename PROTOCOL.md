@@ -9,6 +9,7 @@ Headers use ASCII with LF. Binary fields use little-endian order. The caller ser
 | `render frames samplePosition tempo quarterPosition playing noteCount parameterCount controlCount\n` | Stereo float32 input, then notes, parameters and controls | `AUDIO byteCount\n` and interleaved stereo float32 output |
 | `save\n` | None | `STATE componentLength controllerLength\n`, then the two opaque byte arrays |
 | `load componentLength controllerLength\n` | Component bytes followed by controller bytes | `OK latencySamples tailSamples\n` |
+| `reset\n` | None | `OK latencySamples tailSamples\n` |
 | `editor open\n`, `editor close\n`, `editor status\n` | None | `EDITOR open revision\n` |
 | `parameters\n` | None | `PARAMETERS byteLength\n`, then UTF-8 JSON |
 | `parameter id value\n` | None | `EDITOR open revision\n` |
@@ -27,6 +28,10 @@ Latency is an unsigned 32-bit frame count. READY reports startup latency; each s
 Tail is the unsigned 32-bit getTailSamples report after setup or state restoration: 0 means no decay and 4294967295 means infinite decay. Serial chains sum finite decay times and expose Infinity if any effect reports infinite decay. The consumer owns silence input, end detection and Stop. Tail reports do not advance time or apply compensation. Rebuild the host with clients that use this framing; old READY/OK replies are not accepted.
 
 State lengths are byte counts and their sum is at most 64 MiB. The TypeScript client enforces a 30-second response timeout. Module scan uses `--scan PATH` and returns one JSON array of `{id,name,vendor,version,category}`. Scan has no audio protocol or musical instance lifecycle.
+
+Reset clears sound-processing state while retaining the same component, controller and attached native view. Pending editor parameters first reach the processor through a zero-sample flush. The host calls setProcessing(false), setActive(false), setActive(true), then setProcessing(true), and clears its audio/event/parameter buffers and process context. It does not call setState, reload the preset, close the editor or produce hidden audio frames. The returned latency and tail are the current plugin reports. Reset failure returns an ERROR correction and exits only this instance's host process. The caller owns Stop/seek/loop and must clear its own PCM queues and alignment state. Actual third-party plugins must be checked for correct activation-reset behavior.
+
+The remote client sends PATCH without a body to the same caller-supplied authenticated endpoint and requires X-VST3-Latency-Samples and X-VST3-Tail-Samples on success, as for PUT. Reset shares the render/state pending-operation guard, response timeout and close cancellation. The portable serial chain resets each existing connection in order; it opens no replacement instances and applies no clock or compensation.
 
 Editor open is 0 or 1; revision is a nonnegative safe integer in the client. Opening an already open window brings it forward. An unavailable native view returns open 0 without closing audio. Closing detaches the view and frame while keeping the same processor and state. The consumer owns target selection, window-close observation, capture, project history and playback reset policy. Revision counts parameter notifications; it is not proof that opaque state stayed unchanged.
 

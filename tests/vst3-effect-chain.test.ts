@@ -6,15 +6,16 @@ import type { Vst3State } from "../client/vst3-state";
 const block = (): Vst3EffectBlock => ({ samples: Float32Array.of(0.25, -0.5, 0.5, -0.25), samplePosition: 127, quarterPosition: 1.75, tempo: 93.5, playing: true });
 function effect(latencySamples: number, process: (block: Vst3AudioBlock) => Float32Array | Promise<Float32Array> = request => request.samples) {
   const requests: Vst3AudioBlock[] = [];
-  let closed = 0, saved = 0;
+  let closed = 0, saved = 0, resets = 0;
   const state: Vst3State = { component: Uint8Array.of(latencySamples, 255), controller: Uint8Array.of(128) };
   const connection: Vst3EffectConnection = {
     get latencySamples() { return latencySamples; }, tailSamples: 0,
     async render(request) { requests.push(structuredClone(request)); return process(request); },
     async save() { saved++; return state; },
+    async reset() { resets++; },
     async close() { closed++; },
   };
-  return { connection, requests, state, setLatency(frames: number) { latencySamples = frames; }, get closed() { return closed; }, get saved() { return saved; } };
+  return { connection, requests, state, setLatency(frames: number) { latencySamples = frames; }, get closed() { return closed; }, get saved() { return saved; }, get resets() { return resets; } };
 }
 
 test("effect chains preserve order, transport, input PCM and per-effect parameter offsets", async () => {
@@ -76,6 +77,42 @@ test("effect preparation closes earlier instances if a later plugin is unavailab
   const invalid = effect(-1);
   await expect(Vst3EffectChain.create([async () => invalid.connection])).rejects.toThrow("invalid audio delay");
   expect(invalid.closed).toBe(1);
+});
+
+test("effect chain reset keeps its sessions and state while resetting each processor in order", async () => {
+  const first = effect(31), second = effect(129), order: number[] = [];
+  let opened = 0;
+  first.connection.reset = async () => { order.push(1); }; second.connection.reset = async () => { order.push(2); };
+  const chain = await Vst3EffectChain.create([async () => { opened++; return first.connection; }, async () => { opened++; return second.connection; }]);
+  try {
+    const before = await chain.save();
+    await chain.reset();
+    expect(order).toEqual([1, 2]); expect(opened).toBe(2); expect([first.closed, second.closed]).toEqual([0, 0]);
+    expect(await chain.save()).toEqual(before); expect(chain.latencySamples).toBe(160);
+    expect(await chain.render(block())).toEqual(block().samples);
+  } finally { await chain.close(); }
+});
+
+test("effect chain reset refreshes the current finite or infinite decay report", async () => {
+  const first = effect(0), second = effect(0);
+  let tail = 0;
+  Object.defineProperty(first.connection, "tailSamples", { get: () => tail });
+  first.connection.reset = async () => { tail = tail === 0 ? 48000 : 0xffffffff; };
+  const chain = await Vst3EffectChain.create([async () => first.connection, async () => second.connection]);
+  try { expect(chain.tailSamples).toBe(0); await chain.reset(); expect(chain.tailSamples).toBe(48000); await chain.reset(); expect(chain.tailSamples).toBe(Infinity); }
+  finally { await chain.close(); }
+});
+
+test("effect chain reset rejects concurrent audio and closes the chain on a failed reset", async () => {
+  let finish!: (samples: Float32Array) => void;
+  const first = effect(0, () => new Promise(resolve => { finish = resolve; })), second = effect(0);
+  const chain = await Vst3EffectChain.create([async () => first.connection, async () => second.connection]);
+  const pending = chain.render(block());
+  await expect(chain.reset()).rejects.toThrow("still pending");
+  finish(block().samples); await pending;
+  first.connection.reset = async () => { throw new Error("Reset failed. Reopen the plugin."); };
+  await expect(chain.reset()).rejects.toThrow("Reset failed");
+  expect(second.resets).toBe(0); expect([first.closed, second.closed]).toEqual([1, 1]);
 });
 
 test("a failed effect closes the whole chain without bypass or a later effect render", async () => {

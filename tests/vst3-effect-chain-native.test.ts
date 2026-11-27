@@ -18,7 +18,7 @@ async function open(saved: Vst3State): Promise<Vst3EffectConnection> {
   const session = new Vst3Session(host, plugin, effectId, 48000);
   try {
     await session.ready; await session.load(saved);
-    return { get latencySamples() { return session.latencySamples; }, get tailSamples() { return session.tailSamples; }, render: block => session.render(block), save: () => session.save(), close: async () => { session.dispose(); } };
+    return { get latencySamples() { return session.latencySamples; }, get tailSamples() { return session.tailSamples; }, render: block => session.render(block), save: () => session.save(), reset: () => session.reset(), close: async () => { session.dispose(); } };
   } catch (error) { session.dispose(); throw error; }
 }
 
@@ -52,4 +52,15 @@ nativeTest("native effect chain preserves serial latency, automation offsets, dr
     expect(samples.subarray(0, 320).every(value => value === 0)).toBe(true);
     expect(samples.subarray(320).every(value => value === 0.375)).toBe(true);
   } finally { await restored.close(); }
+});
+
+nativeTest("native chain reset retains ordered state and clears all accumulated delay", async () => {
+  const chain = await Vst3EffectChain.create([() => open(state(0.5, 31)), () => open(state(0.25, 129))]);
+  try {
+    await chain.render({ samples: new Float32Array(256).fill(1), samplePosition: 0, quarterPosition: 0, tempo: 120, playing: true });
+    const saved = await chain.save();
+    await chain.reset();
+    expect(await chain.save()).toEqual(saved); expect(chain.latencySamples).toBe(160);
+    expect(await chain.render({ samples: new Float32Array(384), samplePosition: 0, quarterPosition: 0, tempo: 120, playing: false })).toEqual(new Float32Array(384));
+  } finally { await chain.close(); }
 });

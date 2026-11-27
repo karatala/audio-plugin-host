@@ -194,12 +194,7 @@ public:
     }
 
     void save() {
-        if (this->editor->hasPendingChanges()) {
-            this->parameters.clearQueue(); this->outputParameters.clearQueue(); this->editor->feed(this->parameters);
-            ProcessData flush {}; flush.processMode = kRealtime; flush.symbolicSampleSize = kSample32; flush.inputParameterChanges = &this->parameters; flush.outputParameterChanges = &this->outputParameters;
-            if (this->processor->process(flush) != kResultOk) throw std::runtime_error("The plugin could not apply its edited settings. Keep the project open, reopen the plugin and try again.");
-            this->editor->update(this->outputParameters);
-        }
+        this->flushEditorChanges();
         ResizableMemoryIBStream componentState, controllerState;
         if (this->component->getState(&componentState) != kResultOk) throw std::runtime_error("The plugin could not save its state. Keep the project open and try again.");
         if (this->controller) this->controller->getState(&controllerState);
@@ -207,6 +202,27 @@ public:
         std::cout << "STATE " << componentBytes.size() << ' ' << controllerBytes.size() << '\n';
         std::cout.write(reinterpret_cast<const char*>(componentBytes.data()), componentBytes.size());
         std::cout.write(reinterpret_cast<const char*>(controllerBytes.data()), controllerBytes.size()); std::cout.flush();
+    }
+
+    void reset() {
+        this->flushEditorChanges();
+        if (this->processor->setProcessing(false) != kResultOk || this->component->setActive(false) != kResultOk) throw std::runtime_error("Cannot reset this plugin's sound. Stop playback and reopen the plugin.");
+        this->active = false;
+        this->events.clear(); this->parameters.clearQueue(); this->outputParameters.clearQueue();
+        this->context = {}; this->data.numSamples = 0;
+        for (const auto direction : { kInput, kOutput }) {
+            const int32 busCount = direction == kInput ? this->data.numInputs : this->data.numOutputs;
+            auto* buses = direction == kInput ? this->data.inputs : this->data.outputs;
+            for (int32 idx = 0; idx < busCount; idx++) {
+                buses[idx].silenceFlags = 0;
+                for (int32 channel = 0; channel < buses[idx].numChannels; channel++) std::fill_n(buses[idx].channelBuffers32[channel], 4096, 0.0f);
+            }
+        }
+        if (this->component->setActive(true) != kResultOk) throw std::runtime_error("Cannot reactivate this plugin after resetting sound. Reopen the plugin and try again.");
+        this->active = true;
+        if (this->processor->setProcessing(true) != kResultOk) throw std::runtime_error("Cannot resume this plugin after resetting sound. Reopen the plugin and try again.");
+        this->reportedLatency = this->processor->getLatencySamples();
+        std::cout << "OK " << this->reportedLatency << ' ' << this->processor->getTailSamples() << '\n' << std::flush;
     }
 
     void load(std::istringstream& command) {
@@ -256,6 +272,13 @@ public:
     }
 
 private:
+    void flushEditorChanges() {
+        if (!this->editor->hasPendingChanges()) return;
+        this->parameters.clearQueue(); this->outputParameters.clearQueue(); this->editor->feed(this->parameters);
+        ProcessData flush {}; flush.processMode = kRealtime; flush.symbolicSampleSize = kSample32; flush.inputParameterChanges = &this->parameters; flush.outputParameterChanges = &this->outputParameters;
+        if (this->processor->process(flush) != kResultOk) throw std::runtime_error("The plugin could not apply its edited settings. Keep the project open, reopen the plugin and try again.");
+        this->editor->update(this->outputParameters);
+    }
     void checkLatency() const { if (this->processor->getLatencySamples() != this->reportedLatency) throw std::runtime_error("The VST3 plugin changed its audio delay. Stop playback and reopen the instrument, then try again."); }
     uint32 reportedLatency = 0;
     HostApplication application;
@@ -304,6 +327,10 @@ int run(const std::vector<std::string>& arguments) {
         }
         else if (operation == "save") plugin.save();
         else if (operation == "load") plugin.load(command);
+        else if (operation == "reset") {
+            try { plugin.reset(); }
+            catch (const std::exception& error) { std::cout << "ERROR " << jsonString(error.what()) << '\n' << std::flush; throw; }
+        }
         else if (operation == "editor") plugin.edit(command);
         else if (operation == "parameters") plugin.describeParameters();
         else if (operation == "parameter") plugin.setParameter(command);

@@ -112,6 +112,55 @@ test("remote VST3 state preserves opaque bytes and rejects incomplete envelopes"
   await session.close();
 });
 
+test("remote reset uses the same capability and retains opaque state without loading a preset", async () => {
+  const methods: string[] = [], saved = { component: Uint8Array.of(7, 0, 255), controller: Uint8Array.of(3) };
+  const session = new Vst3RemoteSession(info, (async (input, options) => {
+    expect(input).toBe(info.endpoint); expect(options?.headers).toMatchObject({ Authorization: `Bearer ${info.sessionId}` });
+    methods.push(options!.method!);
+    if (options?.method === "GET") return new Response(encodeVst3State(saved));
+    if (options?.method === "PATCH") { expect(options.body).toBeUndefined(); return new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "64", "X-VST3-Tail-Samples": "48000" } }); }
+    if (options?.method === "DELETE") return new Response(null, { status: 204 });
+    return new Response(encodeVst3Samples(block().samples));
+  }) as typeof fetch);
+  try {
+    expect(await session.save()).toEqual(saved);
+    await session.reset(); expect(session.latencySamples).toBe(64); expect(session.tailSamples).toBe(48000);
+    expect(await session.save()).toEqual(saved); expect(await session.render(block())).toEqual(block().samples);
+    expect(methods).toEqual(["GET", "PATCH", "GET", "POST"]);
+  } finally { await session.close(); }
+});
+
+test("remote reset shares the pending-operation guard and close cancels a late reset response", async () => {
+  let finish!: (response: Response) => void;
+  const requests: RequestInit[] = [];
+  const session = new Vst3RemoteSession(info, (async (_input, options) => {
+    requests.push(options!);
+    if (options?.method === "DELETE") return new Response(null, { status: 204 });
+    return new Promise<Response>(resolve => { finish = resolve; });
+  }) as typeof fetch);
+  const pending = session.reset();
+  await expect(session.render(block())).rejects.toThrow("still pending");
+  await expect(session.save()).rejects.toThrow("still pending");
+  await expect(session.reset()).rejects.toThrow("still pending");
+  await session.close();
+  finish(new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "23", "X-VST3-Tail-Samples": "0" } }));
+  await expect(pending).rejects.toThrow("closed");
+  expect(requests.map(options => options.method)).toEqual(["PATCH", "DELETE"]); expect(requests[0].signal!.aborted).toBe(true);
+});
+
+test("remote reset rejects missing reports and retains the isolated host correction", async () => {
+  for (const failure of ["reports", "host"] as const) {
+    let closed = false;
+    const correction = "Cannot reset this plugin's sound. Stop playback and reopen the plugin.";
+    const session = new Vst3RemoteSession(info, (async (_input, options) => {
+      if (options?.method === "DELETE") { closed = true; return new Response(null, { status: 204 }); }
+      return failure === "reports" ? new Response(null, { status: 204 }) : Response.json({ error: correction }, { status: 502 });
+    }) as typeof fetch);
+    await expect(session.reset()).rejects.toThrow(failure === "reports" ? "invalid audio delay" : correction);
+    expect(closed).toBe(true);
+  }
+});
+
 test("VST3 latency rejects missing or malformed reports and closes a failed restore", async () => {
   for (const value of [null, "", "-1", "1.5", "NaN", "4294967296"]) expect(() => parseVst3Latency(value)).toThrow("invalid audio delay");
   expect(parseVst3Latency("0")).toBe(0); expect(parseVst3Latency("4294967295")).toBe(4294967295);

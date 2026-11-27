@@ -6,6 +6,7 @@ export interface Vst3EffectConnection {
   readonly tailSamples: number;
   render(block: Vst3AudioBlock): Promise<Float32Array>;
   save(): Promise<Vst3State>;
+  reset(): Promise<void>;
   close(): Promise<void>;
 }
 export type Vst3EffectBlock = Pick<Vst3AudioBlock, "samples" | "samplePosition" | "quarterPosition" | "tempo" | "playing">;
@@ -16,7 +17,8 @@ export class Vst3EffectChain {
   private closing: Promise<void> | null = null;
   private readonly latencies: number[];
   readonly latencySamples: number;
-  readonly tailSamples: number;
+  private currentTail: number;
+  get tailSamples() { return this.currentTail; }
 
   static async create(openEffects: readonly (() => Promise<Vst3EffectConnection>)[]) {
     const effects: Vst3EffectConnection[] = [];
@@ -33,7 +35,7 @@ export class Vst3EffectChain {
     this.latencies = effects.map(effect => parseVst3Latency(String(effect.latencySamples)));
     this.latencySamples = this.latencies.reduce((total, frames) => total + frames, 0);
     const tails = effects.map(effect => parseVst3Tail(String(effect.tailSamples)));
-    this.tailSamples = tails.includes(vst3InfiniteTail) ? Infinity : tails.reduce((total, frames) => total + frames, 0);
+    this.currentTail = tails.includes(vst3InfiniteTail) ? Infinity : tails.reduce((total, frames) => total + frames, 0);
     if (!Number.isSafeInteger(this.latencySamples)) throw new Error("Cannot align this VST3 effect chain. Remove an effect with a large audio delay and try again.");
   }
 
@@ -82,6 +84,14 @@ export class Vst3EffectChain {
         states.push({ component: state.component.slice(), controller: state.controller.slice() });
       }
       return states;
+    });
+  }
+
+  reset(): Promise<void> {
+    return this.operation(async () => {
+      for (const effect of this.effects) { await effect.reset(); this.checkOpen(); }
+      const tails = this.effects.map(effect => parseVst3Tail(String(effect.tailSamples)));
+      this.currentTail = tails.includes(vst3InfiniteTail) ? Infinity : tails.reduce((total, frames) => total + frames, 0);
     });
   }
 

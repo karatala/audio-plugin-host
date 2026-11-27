@@ -101,6 +101,16 @@ export class Vst3Session {
       this.currentTail = parseVst3Tail(matched[2]);
     });
   }
+  reset(): Promise<void> {
+    return this.operation(async () => {
+      this.child.stdin.write("reset\n");
+      const reply = await this.line();
+      if (reply.startsWith("ERROR ")) { const detail: unknown = JSON.parse(reply.slice(6)); if (typeof detail === "string") throw new Vst3RenderError(detail); }
+      const matched = /^OK (\d+) (\d+)$/.exec(reply);
+      if (!matched) throw new Error("The plugin could not reset its sound. Reopen it and try again.");
+      this.currentLatency = parseVst3Latency(matched[1]); this.currentTail = parseVst3Tail(matched[2]);
+    });
+  }
   editor(action: "open" | "close" | "status"): Promise<Vst3EditorStatus> {
     if (!["open", "close", "status"].includes(action)) return Promise.reject(new Error("Cannot change the plugin window. Use open, close or status and try again."));
     return this.operation(async () => { this.child.stdin.write(`editor ${action}\n`); return parseVst3EditorStatus(await this.line()); });

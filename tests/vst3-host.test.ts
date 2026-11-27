@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { once } from "node:events";
 import { resolve } from "node:path";
 import { probeVst3Plugin } from "../client/vst3-probe";
 import { Vst3Session } from "../client/vst3-session";
@@ -105,6 +107,77 @@ nativeTest("native parameter edits reach the same processor and save without adv
     await expect(session.setParameter(17, 2)).rejects.toThrow("0 to 1");
     expect((await session.parameters()).find(parameter => parameter.id === 17)!.value).toBe(0.5);
   } finally { session.dispose(); }
+});
+
+nativeTest("native reset clears held notes and effect delay without replacing saved settings", async () => {
+  const instrument = new Vst3Session(host, plugin, instrumentId, 48000), effect = new Vst3Session(host, plugin, effectId, 48000);
+  try {
+    await Promise.all([instrument.ready, effect.ready]);
+    await instrument.setParameter(17, 0.5);
+    const sounding = await instrument.render({ ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 1, velocity: 1 }] });
+    expect(sounding.some(value => value !== 0)).toBe(true);
+    const instrumentState = await instrument.save();
+    await instrument.reset();
+    expect(await instrument.save()).toEqual(instrumentState);
+    expect(await instrument.render(block(new Float32Array(256)))).toEqual(new Float32Array(256));
+    const attack = { ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 2, velocity: 1 }] };
+    expect(await instrument.render(attack)).toEqual(sounding);
+    const component = new Uint8Array(8), view = new DataView(component.buffer); view.setFloat32(0, 0.75, true); view.setUint32(4, 31, true);
+    await effect.load({ component, controller: new Uint8Array() });
+    await effect.render(block(new Float32Array(128).fill(1)));
+    const effectState = await effect.save();
+    await effect.reset();
+    expect(effect.latencySamples).toBe(31); expect(await effect.save()).toEqual(effectState);
+    expect(await effect.render(block(new Float32Array(128)))).toEqual(new Float32Array(128));
+    const output = await effect.render(block(new Float32Array(128).fill(1)));
+    expect(output.subarray(0, 62)).toEqual(new Float32Array(62)); expect(output.subarray(62)).toEqual(new Float32Array(66).fill(0.75));
+  } finally { instrument.dispose(); effect.dispose(); }
+});
+
+nativeTest("native reset retains the open editor attachment and flushes its last parameter edit", async () => {
+  const session = new Vst3Session(host, plugin, effectId, 48000);
+  try {
+    await session.ready; await session.editor("open"); await Bun.sleep(100);
+    const before = await session.editor("status"), details = await session.parameters();
+    const attachments = details.find(parameter => parameter.id === 21)!.value;
+    expect(attachments).toBe(0.01); expect(details.find(parameter => parameter.id === 20)!.value).toBe(1);
+    await session.setParameter(17, 0.5);
+    await session.reset();
+    expect(await session.editor("status")).toEqual({ open: true, revision: before.revision + 1 });
+    const after = await session.parameters();
+    expect(after.find(parameter => parameter.id === 21)!.value).toBe(attachments); expect(after.find(parameter => parameter.id === 20)!.value).toBe(1);
+    expect(new DataView((await session.save()).component.buffer).getFloat32(0, true)).toBe(0.5);
+    expect(await session.render(block(new Float32Array(64).fill(1)))).toEqual(new Float32Array(64).fill(0.5));
+  } finally { session.dispose(); }
+});
+
+nativeTest("a terminated host or stalled response leaves another plugin process usable", async () => {
+  for (const mode of ["exit", "stall"] as const) {
+    const failed = new Vst3Session(host, plugin, effectId, 48000), healthy = new Vst3Session(host, plugin, effectId, 48000);
+    const originalTimeout = globalThis.setTimeout;
+    let child: ChildProcessWithoutNullStreams | undefined;
+    try {
+      await Promise.all([failed.ready, healthy.ready]);
+      // Control only this host's process/pipe; do not add fault behavior to the plugin fixture.
+      child = Reflect.get(failed, "child") as ChildProcessWithoutNullStreams;
+      const exited = once(child, "exit");
+      if (mode === "exit") {
+        child.kill(); await exited;
+        await expect(failed.reset()).rejects.toThrow();
+      } else {
+        child.stdout.pause();
+        let responseDeadline = 0;
+        globalThis.setTimeout = ((handler, delay, ...parameters) => { if (delay === 30000) responseDeadline = delay; return originalTimeout(handler, delay === 30000 ? 20 : delay, ...parameters); }) as typeof setTimeout;
+        await expect(failed.reset()).rejects.toThrow("did not respond within 30 seconds");
+        globalThis.setTimeout = originalTimeout; child.stdout.resume();
+        await exited; expect(responseDeadline).toBe(30000);
+      }
+      const input = new Float32Array(128).fill(1);
+      expect(await healthy.render(block(input))).toEqual(input.map(value => value * 0.25));
+      await healthy.reset();
+      expect(await healthy.render(block(input))).toEqual(input.map(value => value * 0.25));
+    } finally { globalThis.setTimeout = originalTimeout; child?.stdout.resume(); failed.dispose(); healthy.dispose(); }
+  }
 });
 
 nativeTest("native plugin window pumps idle events, forwards edits, resizes and detaches without closing audio", async () => {
