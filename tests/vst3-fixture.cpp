@@ -5,9 +5,14 @@
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivstnoteexpression.h"
+#include "public.sdk/source/common/pluginview.h"
 #include <cmath>
 #include <map>
 #include <deque>
+#include <cstring>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace RachanaAudioTest {
 using namespace Steinberg;
@@ -16,9 +21,57 @@ const FUID instrumentId(0x52414348, 0x414E4154, 0x45535449, 0x4E535452);
 const FUID effectId(0x52414348, 0x414E4154, 0x45535445, 0x46464543);
 const FUID controllerId(0x52414348, 0x414E4154, 0x45535443, 0x4F4E5452);
 
+#if defined(_WIN32)
+class FixtureView final : public CPluginView {
+public:
+    explicit FixtureView(EditController* controller) : controller(controller) { ViewRect size(0, 0, 240, 100); this->setRect(size); }
+    tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override { return std::strcmp(type, kPlatformTypeHWND) == 0 ? kResultTrue : kResultFalse; }
+    tresult PLUGIN_API attached(void* parent, FIDString type) override {
+        if (CPluginView::attached(parent, type) != kResultOk) return kResultFalse;
+        this->child = CreateWindowW(L"STATIC", L"Rachana VST3 editor test", WS_CHILD | WS_VISIBLE, 0, 0, 220, 80, static_cast<HWND>(parent), nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!this->child) return kResultFalse;
+        SetWindowLongPtrW(this->child, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        this->controller->setParamNormalized(20, 1);
+        SetTimer(this->child, 1, 30, timerProcedure); return kResultOk;
+    }
+    tresult PLUGIN_API removed() override {
+        if (this->child) { KillTimer(this->child, 1); DestroyWindow(this->child); this->child = nullptr; }
+        this->controller->setParamNormalized(20, 0); return CPluginView::removed();
+    }
+private:
+    static void CALLBACK timerProcedure(HWND handle, UINT, UINT_PTR, DWORD) {
+        auto* owner = reinterpret_cast<FixtureView*>(GetWindowLongPtrW(handle, GWLP_USERDATA));
+        KillTimer(handle, 1);
+        owner->controller->beginEdit(17); owner->controller->setParamNormalized(17, 0.75); owner->controller->performEdit(17, 0.75); owner->controller->endEdit(17);
+        ViewRect size(0, 0, 320, 120); RECT client {};
+        if (!owner->plugFrame || owner->plugFrame->resizeView(owner, &size) != kResultOk || !GetClientRect(static_cast<HWND>(owner->systemWindow), &client) || client.right != 320 || client.bottom != 120) owner->controller->setParamNormalized(20, 0);
+    }
+    IPtr<EditController> controller;
+    HWND child = nullptr;
+};
+#endif
+
 class FixtureController final : public EditController, public IMidiMapping, public INoteExpressionController {
 public:
     static FUnknown* create(void*) { return static_cast<IEditController*>(new FixtureController()); }
+    tresult PLUGIN_API initialize(FUnknown* context) override {
+        const auto result = EditController::initialize(context);
+        if (result != kResultOk) return result;
+        this->parameters.addParameter(STR16("Gain"), STR16(""), 0, 0.25, ParameterInfo::kCanAutomate, 17);
+        this->parameters.addParameter(STR16("Editor attached"), STR16(""), 1, 0, ParameterInfo::kIsReadOnly, 20);
+        return kResultOk;
+    }
+    tresult PLUGIN_API setComponentState(IBStream* state) override {
+        float gain = 0;
+        if (!state || state->read(&gain, sizeof(gain), nullptr) != kResultOk) return kResultFalse;
+        return this->setParamNormalized(17, gain);
+    }
+    IPlugView* PLUGIN_API createView(FIDString name) override {
+#if defined(_WIN32)
+        if (std::strcmp(name, ViewType::kEditor) == 0) return new FixtureView(this);
+#endif
+        return nullptr;
+    }
     tresult PLUGIN_API getMidiControllerAssignment(int32 bus, int16 channel, CtrlNumber controller, ParamID& parameter) override {
         if (bus != 0 || channel != 0 || (controller != 1 && controller != 129)) return kResultFalse;
         parameter = controller == 1 ? 17 : 18; return kResultOk;
@@ -61,18 +114,10 @@ public:
         this->setLatency(latency); return kResultOk;
     }
     tresult PLUGIN_API process(ProcessData& data) override {
+        if (!data.numSamples) { this->applyParameters(data, 0); return kResultOk; }
         int32 nextEvent = 0;
         for (int32 frame = 0; frame < data.numSamples; frame++) {
-            if (data.inputParameterChanges) for (int32 idx = 0; idx < data.inputParameterChanges->getParameterCount(); idx++) {
-                auto* queue = data.inputParameterChanges->getParameterData(idx);
-                for (int32 point = 0; point < queue->getPointCount(); point++) {
-                    int32 offset = 0; ParamValue value = 0; queue->getPoint(point, offset, value);
-                    if (offset != frame) continue;
-                    if (queue->getParameterId() == 17) this->gain = static_cast<float>(value);
-                    if (queue->getParameterId() == 18) this->bend = (value - 0.5) * 4;
-                    if (queue->getParameterId() == 19) this->setLatency(static_cast<uint32>(value * 128));
-                }
-            }
+            this->applyParameters(data, frame);
             while (data.inputEvents && nextEvent < data.inputEvents->getEventCount()) {
                 Event event {}; data.inputEvents->getEvent(nextEvent, event);
                 if (event.sampleOffset > frame) break;
@@ -101,6 +146,18 @@ public:
         data.outputs[0].silenceFlags = 0; return kResultOk;
     }
 private:
+    void applyParameters(ProcessData& data, int32 frame) {
+        if (data.inputParameterChanges) for (int32 idx = 0; idx < data.inputParameterChanges->getParameterCount(); idx++) {
+            auto* queue = data.inputParameterChanges->getParameterData(idx);
+            for (int32 point = 0; point < queue->getPointCount(); point++) {
+                int32 offset = 0; ParamValue value = 0; queue->getPoint(point, offset, value);
+                if (offset != frame) continue;
+                if (queue->getParameterId() == 17) this->gain = static_cast<float>(value);
+                if (queue->getParameterId() == 18) this->bend = (value - 0.5) * 4;
+                if (queue->getParameterId() == 19) this->setLatency(static_cast<uint32>(value * 128));
+            }
+        }
+    }
     void setLatency(uint32 latency) { this->latency = latency; this->delayLine.assign(static_cast<size_t>(latency) * 2, 0); }
     uint32 latency = 0;
     std::deque<float> delayLine;

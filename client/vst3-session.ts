@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { encodeVst3Render, decodeVst3Samples, parseVst3Latency, parseVst3Tail, type Vst3AudioBlock } from "./vst3-audio";
 export type { Vst3AudioBlock, Vst3NoteEvent, Vst3ParameterEvent } from "./vst3-audio";
 import type { Vst3State } from "./vst3-state";
+import { decodeVst3Parameters, isVst3ParameterValue, parseVst3EditorStatus, vst3MaxParameterBytes, type Vst3EditorStatus } from "./vst3-editor";
 export type { Vst3State } from "./vst3-state";
 
 export class Vst3RenderError extends Error {}
@@ -99,6 +100,22 @@ export class Vst3Session {
       this.currentLatency = parseVst3Latency(matched[1]);
       this.currentTail = parseVst3Tail(matched[2]);
     });
+  }
+  editor(action: "open" | "close" | "status"): Promise<Vst3EditorStatus> {
+    if (!["open", "close", "status"].includes(action)) return Promise.reject(new Error("Cannot change the plugin window. Use open, close or status and try again."));
+    return this.operation(async () => { this.child.stdin.write(`editor ${action}\n`); return parseVst3EditorStatus(await this.line()); });
+  }
+  parameters() {
+    return this.operation(async () => {
+      this.child.stdin.write("parameters\n");
+      const matched = /^PARAMETERS (\d+)$/.exec(await this.line());
+      if (!matched || Number(matched[1]) > vst3MaxParameterBytes) throw new Error("Cannot read the plugin parameters. Reopen the plugin or select another one.");
+      return decodeVst3Parameters(await this.bytes(Number(matched[1])));
+    });
+  }
+  setParameter(id: number, value: number): Promise<Vst3EditorStatus> {
+    if (!isVst3ParameterValue(id, value)) return Promise.reject(new Error("Cannot change this plugin parameter. Select an editable parameter and a value from 0 to 1, for example 0.5."));
+    return this.operation(async () => { this.child.stdin.write(`parameter ${id} ${value}\n`); return parseVst3EditorStatus(await this.line()); });
   }
   dispose() { if (this.closed) return; this.closed = true; this.failure = new Error("The plugin was closed. Reopen it before sending more audio."); this.wake?.(); this.child.kill(); }
 }

@@ -14,7 +14,7 @@ smtg_create_public_sdk_common_target()
 smtg_create_public_sdk_hosting_target()
 smtg_create_public_sdk_target()
 
-add_executable(audio-plugin-host src/vst3-host.cpp "${SDK_ROOT}/public.sdk/source/vst/hosting/plugprovider.cpp")
+add_executable(audio-plugin-host src/vst3-host.cpp src/host-input.cpp src/plugin-editor.cpp src/editor-window.cpp "${SDK_ROOT}/public.sdk/source/vst/hosting/plugprovider.cpp")
 target_link_libraries(audio-plugin-host PRIVATE sdk_hosting)
 set_target_properties(audio-plugin-host PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 

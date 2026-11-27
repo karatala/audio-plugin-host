@@ -87,3 +87,43 @@ nativeTest("native VST3 instrument retains sample offsets and rejects an unavail
   try { await expect(missing.ready).rejects.toThrow("Cannot start"); }
   finally { missing.dispose(); }
 });
+
+nativeTest("native parameter edits reach the same processor and save without advancing audio", async () => {
+  const session = new Vst3Session(host, plugin, effectId, 48000);
+  try {
+    await session.ready;
+    const parameters = await session.parameters();
+    expect(parameters.find(parameter => parameter.id === 17)).toMatchObject({ title: "Gain", value: 0.25, defaultValue: 0.25, stepCount: 0 });
+    expect(parameters.find(parameter => parameter.id === 20)!.flags & 2).toBe(2);
+    await session.setParameter(17, 0.5);
+    const saved = await session.save();
+    expect(new DataView(saved.component.buffer).getFloat32(0, true)).toBe(0.5);
+    const samples = new Float32Array(128).fill(1);
+    const [rendered, details] = await Promise.all([session.render(block(samples)), session.parameters()]);
+    expect(rendered).toEqual(samples.map(value => value * 0.5));
+    expect(details.find(parameter => parameter.id === 17)!.value).toBe(0.5);
+    await expect(session.setParameter(17, 2)).rejects.toThrow("0 to 1");
+    expect((await session.parameters()).find(parameter => parameter.id === 17)!.value).toBe(0.5);
+  } finally { session.dispose(); }
+});
+
+nativeTest("native plugin window pumps idle events, forwards edits, resizes and detaches without closing audio", async () => {
+  const session = new Vst3Session(host, plugin, effectId, 48000);
+  try {
+    await session.ready;
+    expect((await session.editor("open")).open).toBe(true);
+    await Bun.sleep(100);
+    const status = await session.editor("status");
+    expect(status.open).toBe(true); expect(status.revision).toBeGreaterThan(0);
+    const parameters = await session.parameters();
+    expect(parameters.find(parameter => parameter.id === 17)!.value).toBe(0.75);
+    expect(parameters.find(parameter => parameter.id === 20)!.value).toBe(1);
+    expect(await session.render(block(new Float32Array(64).fill(1)))).toEqual(new Float32Array(64).fill(0.75));
+    expect((await session.editor("open")).revision).toBe(status.revision);
+    expect((await session.editor("close")).open).toBe(false);
+    expect((await session.parameters()).find(parameter => parameter.id === 20)!.value).toBe(0);
+    const saved = await session.save();
+    expect(new DataView(saved.component.buffer).getFloat32(0, true)).toBe(0.75);
+    expect(await session.render(block(new Float32Array(64).fill(1)))).toEqual(new Float32Array(64).fill(0.75));
+  } finally { session.dispose(); }
+});

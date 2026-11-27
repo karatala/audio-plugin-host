@@ -9,6 +9,9 @@ Headers use ASCII with LF. Binary fields use little-endian order. The caller ser
 | `render frames samplePosition tempo quarterPosition playing noteCount parameterCount controlCount\n` | Stereo float32 input, then notes, parameters and controls | `AUDIO byteCount\n` and interleaved stereo float32 output |
 | `save\n` | None | `STATE componentLength controllerLength\n`, then the two opaque byte arrays |
 | `load componentLength controllerLength\n` | Component bytes followed by controller bytes | `OK latencySamples tailSamples\n` |
+| `editor open\n`, `editor close\n`, `editor status\n` | None | `EDITOR open revision\n` |
+| `parameters\n` | None | `PARAMETERS byteLength\n`, then UTF-8 JSON |
+| `parameter id value\n` | None | `EDITOR open revision\n` |
 | `close\n` | None | Process exits |
 
 Frames are 1-4096. Positions are caller-owned; sample position is a nonnegative integer, quarter position is finite and tempo is positive. Playing is 0 or 1. Each event count is at most 4096. Event offsets are integers within the current block. Sort each list by offset and retain order at equal offsets. The native host merges notes and expressions in offset order. At equal offsets, Note On precedes expressions and Note Off follows them, so the final gain reaches a releasing voice. Retain order within each of these groups. A failed render returns `ERROR "message"\n`, then the process exits; stderr retains developer diagnostics.
@@ -24,3 +27,9 @@ Latency is an unsigned 32-bit frame count. READY reports startup latency; each s
 Tail is the unsigned 32-bit getTailSamples report after setup or state restoration: 0 means no decay and 4294967295 means infinite decay. Serial chains sum finite decay times and expose Infinity if any effect reports infinite decay. The consumer owns silence input, end detection and Stop. Tail reports do not advance time or apply compensation. Rebuild the host with clients that use this framing; old READY/OK replies are not accepted.
 
 State lengths are byte counts and their sum is at most 64 MiB. The TypeScript client enforces a 30-second response timeout. Module scan uses `--scan PATH` and returns one JSON array of `{id,name,vendor,version,category}`. Scan has no audio protocol or musical instance lifecycle.
+
+Editor open is 0 or 1; revision is a nonnegative safe integer in the client. Opening an already open window brings it forward. An unavailable native view returns open 0 without closing audio. Closing detaches the view and frame while keeping the same processor and state. The consumer owns target selection, window-close observation, capture, project history and playback reset policy. Revision counts parameter notifications; it is not proof that opaque state stayed unchanged.
+
+Parameter JSON is at most 8 MiB and contains at most 65536 objects: `{id,title,units,stepCount,defaultValue,value,display,flags}`. IDs are distinct uint32 values. Default and current values are normalized finite numbers from 0 to 1. Step count is an int32 from 0 upward; zero means continuous. Flags retain the signed VST3 int32 bit field. Text fields contain at most 128 UTF-16 code units. Display is the plugin's formatted current value. A value request accepts an existing editable ID and normalized value; invalid requests fail rather than selecting another parameter.
+
+Window and external parameter edits reach the next requested audio block at offset zero. Saving pending edits flushes them with zero samples before component/controller capture; it adds no musical time or audio output. Processor output parameter changes refresh the controller. Windows pumps its window messages on the plugin main thread while a separate bounded reader waits for pipe bytes. Native windows for macOS/Linux are not implemented. Audio/state and metadata APIs remain portable; consumers own later platform integration and verification.

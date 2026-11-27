@@ -9,9 +9,12 @@
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/ivstnoteexpression.h"
+#include "host-input.h"
+#include "plugin-editor.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <iomanip>
 #include <locale>
 #include <sstream>
 #include <stdexcept>
@@ -40,7 +43,7 @@ std::string jsonString(const std::string& value) {
 }
 
 void readBytes(void* output, size_t size) {
-    if (!std::cin.read(static_cast<char*>(output), size)) throw std::runtime_error("The audio request ended before all data arrived. Reopen the plugin and try again.");
+    readHostBytes(output, size);
 }
 
 class Plugin {
@@ -57,6 +60,7 @@ public:
         if (!this->provider || !this->provider->initialize()) throw std::runtime_error("Cannot start this VST3 instrument or effect. Select another plugin or reinstall this one.");
         this->component = this->provider->getComponentPtr();
         this->controller = this->provider->getControllerPtr();
+        this->editor = owned(new PluginEditor(this->controller));
         this->processor = U::cast<IAudioProcessor>(this->component);
         if (!this->processor || this->processor->canProcessSampleSize(kSample32) != kResultTrue) throw std::runtime_error("This plugin cannot process float32 audio. Select a plugin that supports float32 processing.");
         for (const auto direction : { kInput, kOutput }) {
@@ -74,6 +78,7 @@ public:
         this->active = true;
         this->data.inputEvents = &this->events;
         this->data.inputParameterChanges = &this->parameters;
+        this->data.outputParameterChanges = &this->outputParameters;
         this->data.processContext = &this->context;
         this->data.processMode = kRealtime;
         this->data.symbolicSampleSize = kSample32;
@@ -82,6 +87,9 @@ public:
     }
 
     ~Plugin() {
+        this->editor->close();
+        if (this->controller) this->controller->setComponentHandler(nullptr);
+        this->editor.reset();
         if (this->active) { this->processor->setProcessing(false); this->component->setActive(false); }
         this->data.unprepare();
         this->processor.reset(); this->controller.reset(); this->component.reset(); this->provider.reset();
@@ -110,6 +118,8 @@ public:
         }
         this->events.clear();
         this->parameters.clearQueue();
+        this->outputParameters.clearQueue();
+        this->editor->feed(this->parameters);
         std::vector<Event> inputEvents;
         inputEvents.reserve(noteCount + controlCount);
         for (uint32_t idx = 0; idx < noteCount; idx++) {
@@ -129,6 +139,7 @@ public:
             if (fields[1] >= frames || !std::isfinite(value) || value < 0 || value > 1) throw std::runtime_error("Cannot read a plugin parameter. Use a value from 0 to 1, for example 0.5, and try again.");
             int32 queueIndex = 0, pointIndex = 0;
             this->parameters.addParameterData(fields[0], queueIndex)->addPoint(fields[1], value, pointIndex);
+            if (this->controller) this->controller->setParamNormalized(fields[0], value);
         }
         for (uint32_t idx = 0; idx < controlCount; idx++) {
             uint32_t fields[4]; double value = 0;
@@ -170,6 +181,7 @@ public:
         this->context.tempo = tempo;
         this->context.state = ProcessContext::kProjectTimeMusicValid | ProcessContext::kTempoValid | (playing ? ProcessContext::kPlaying : 0);
         if (this->processor->process(this->data) != kResultOk) throw std::runtime_error("The plugin could not process this audio block. Reopen it or select another plugin.");
+        this->editor->update(this->outputParameters);
         this->checkLatency();
         for (uint32_t idx = 0; idx < frames; idx++) for (int32 channel = 0; channel < 2; channel++) {
             const float value = this->data.outputs[0].channelBuffers32[std::min(channel, this->data.outputs[0].numChannels - 1)][idx];
@@ -182,6 +194,12 @@ public:
     }
 
     void save() {
+        if (this->editor->hasPendingChanges()) {
+            this->parameters.clearQueue(); this->outputParameters.clearQueue(); this->editor->feed(this->parameters);
+            ProcessData flush {}; flush.processMode = kRealtime; flush.symbolicSampleSize = kSample32; flush.inputParameterChanges = &this->parameters; flush.outputParameterChanges = &this->outputParameters;
+            if (this->processor->process(flush) != kResultOk) throw std::runtime_error("The plugin could not apply its edited settings. Keep the project open, reopen the plugin and try again.");
+            this->editor->update(this->outputParameters);
+        }
         ResizableMemoryIBStream componentState, controllerState;
         if (this->component->getState(&componentState) != kResultOk) throw std::runtime_error("The plugin could not save its state. Keep the project open and try again.");
         if (this->controller) this->controller->getState(&controllerState);
@@ -204,6 +222,39 @@ public:
         std::cout << "OK " << this->reportedLatency << ' ' << this->processor->getTailSamples() << '\n' << std::flush;
     }
 
+    void edit(std::istringstream& command) {
+        std::string action; command >> action;
+        if (action == "open") this->editor->open();
+        else if (action == "close") this->editor->close();
+        else if (action != "status") throw std::runtime_error("Cannot change the plugin window. Use open, close or status and try again.");
+        std::cout << "EDITOR " << (this->editor->isOpen() ? 1 : 0) << ' ' << this->editor->revision() << '\n' << std::flush;
+    }
+
+    void describeParameters() {
+        std::ostringstream description; description.imbue(std::locale::classic()); description << std::setprecision(17) << '[';
+        const int32 count = this->controller ? this->controller->getParameterCount() : 0;
+        if (count < 0 || count > 65536) throw std::runtime_error("Cannot read the plugin parameters. Update the plugin or select another one.");
+        for (int32 idx = 0; idx < count; idx++) {
+            ParameterInfo info {}; String128 label {};
+            if (this->controller->getParameterInfo(idx, info) != kResultOk) throw std::runtime_error("Cannot read the plugin parameters. Update the plugin or select another one.");
+            const auto value = this->controller->getParamNormalized(info.id);
+            if (!std::isfinite(value) || value < 0 || value > 1 || !std::isfinite(info.defaultNormalizedValue) || info.defaultNormalizedValue < 0 || info.defaultNormalizedValue > 1 || info.stepCount < 0) throw std::runtime_error("The plugin returned an invalid parameter. Update the plugin or select another one.");
+            this->controller->getParamStringByValue(info.id, value, label);
+            info.title[127] = 0; info.units[127] = 0; label[127] = 0;
+            if (idx) description << ',';
+            description << "{\"id\":" << info.id << ",\"title\":" << jsonString(StringConvert::convert(info.title)) << ",\"units\":" << jsonString(StringConvert::convert(info.units)) << ",\"stepCount\":" << info.stepCount << ",\"defaultValue\":" << info.defaultNormalizedValue << ",\"value\":" << value << ",\"display\":" << jsonString(StringConvert::convert(label)) << ",\"flags\":" << info.flags << '}';
+            if (description.tellp() > 8 * 1024 * 1024 - 1) throw std::runtime_error("The plugin returned too many parameter details. Select another plugin or use its native window.");
+        }
+        description << ']'; const auto bytes = description.str();
+        std::cout << "PARAMETERS " << bytes.size() << '\n'; std::cout.write(bytes.data(), bytes.size()); std::cout.flush();
+    }
+
+    void setParameter(std::istringstream& command) {
+        uint32 id = 0; double value = 0;
+        if (!(command >> id >> value) || !this->editor->setParameter(id, value)) throw std::runtime_error("Cannot change this plugin parameter. Select an editable parameter and a value from 0 to 1, for example 0.5.");
+        std::cout << "EDITOR " << (this->editor->isOpen() ? 1 : 0) << ' ' << this->editor->revision() << '\n' << std::flush;
+    }
+
 private:
     void checkLatency() const { if (this->processor->getLatencySamples() != this->reportedLatency) throw std::runtime_error("The VST3 plugin changed its audio delay. Stop playback and reopen the instrument, then try again."); }
     uint32 reportedLatency = 0;
@@ -213,9 +264,11 @@ private:
     IPtr<IComponent> component;
     IPtr<IEditController> controller;
     IPtr<IAudioProcessor> processor;
+    IPtr<PluginEditor> editor;
     HostProcessData data;
     EventList events { 8192 };
     ParameterChanges parameters;
+    ParameterChanges outputParameters;
     ProcessContext context {};
     double sampleRate;
     bool active = false;
@@ -241,7 +294,7 @@ int run(const std::vector<std::string>& arguments) {
     if (!std::isfinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) throw std::runtime_error("Cannot use this sample rate. Select a rate from 8000 to 192000 Hz, for example 48000.");
     Plugin plugin(arguments[1], arguments[2], sampleRate);
     std::string line;
-    while (std::getline(std::cin, line)) {
+    while (readHostLine(line)) {
         if (line.size() > 256) throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
         std::istringstream command(line); command.imbue(std::locale::classic());
         std::string operation; command >> operation;
@@ -251,6 +304,9 @@ int run(const std::vector<std::string>& arguments) {
         }
         else if (operation == "save") plugin.save();
         else if (operation == "load") plugin.load(command);
+        else if (operation == "editor") plugin.edit(command);
+        else if (operation == "parameters") plugin.describeParameters();
+        else if (operation == "parameter") plugin.setParameter(command);
         else if (operation == "close") return 0;
         else throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
     }

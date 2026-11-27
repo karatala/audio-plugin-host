@@ -14,7 +14,7 @@ cmake --build tmp/native --config Release --target audio-plugin-host audio-plugi
 bun test tests/vst3-host.test.ts
 ```
 
-The test fixture is Windows-only. macOS/Linux host sources are configured but need separate build checks. The test does not open an application window or audio device. Keep all generated output in ignored tmp/.
+The test fixture is Windows-only. macOS/Linux host sources are configured but need separate build checks. Editor checks briefly open a native fixture window; no consumer application or audio device is started. Keep all generated output in ignored tmp/.
 
 ## Client and process
 
@@ -43,4 +43,6 @@ Run `bun test tests/vst3-effect-chain.test.ts tests/vst3-audio.test.ts` for port
 
 ## Current scope
 
-The native fixture checks module discovery, stereo processing, note and parameter offsets, state restore and invalid requests. MIDI controls resolve through IMidiMapping. Note On tuning and per-note volume/tuning use the standard VST3 units; unsupported continuous expressions fail explicitly. Portable tests cover the framing and preserved HTTP error messages. New native expression checks require rebuilding the host and fixture before running them. Consumers apply latency compensation. Native plugin windows and other expression types remain open. Project integration belongs to consumers. Rachana keeps folder settings, track assignments and shared transport in its own repository.
+`Vst3Session.editor("open" | "close" | "status")` controls the view of the same audio instance and returns `{open,revision}`. Windows supports native HWND views, idle events, plugin-requested resizing and detach. macOS/Linux native windows remain open work. `parameters()` returns verified IDs, names, units, step counts, flags, normalized values/defaults and plugin-formatted values. `setParameter(id,value)` queues one normalized edit. All these process requests share the existing queue with audio and opaque state. The consumer owns readable controls, automation timing, capture on close and Undo/Redo. Always save after close, including when the parameter revision did not change.
+
+The native fixture checks module discovery, stereo processing, note and parameter offsets, state restore, invalid requests and native window edits. MIDI controls resolve through IMidiMapping. Note On tuning and per-note volume/tuning use the standard VST3 units; unsupported continuous expressions fail explicitly. Portable tests cover the framing and preserved HTTP error messages. Native checks require matching rebuilt host and fixture files. Consumers apply latency compensation. Other expression types remain open. Project integration belongs to consumers. Rachana keeps folder settings, track assignments and shared transport in its own repository.
