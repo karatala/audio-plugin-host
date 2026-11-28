@@ -68,14 +68,7 @@ public:
         this->editor = owned(new PluginEditor(this->controller));
         this->processor = U::cast<IAudioProcessor>(this->component);
         if (!this->processor || this->processor->canProcessSampleSize(kSample32) != kResultTrue) throw std::runtime_error("This plugin cannot process float32 audio. Select a plugin that supports float32 processing.");
-        for (const auto direction : { kInput, kOutput }) {
-            for (int32 idx = 0; idx < this->component->getBusCount(kAudio, direction); idx++) {
-                BusInfo info {};
-                if (this->component->getBusInfo(kAudio, direction, idx, info) != kResultOk) throw std::runtime_error("Cannot read the plugin audio connections. Reinstall the plugin or select another one.");
-                this->component->activateBus(kAudio, direction, idx, info.busType == kMain);
-            }
-            for (int32 idx = 0; idx < this->component->getBusCount(kEvent, direction); idx++) this->component->activateBus(kEvent, direction, idx, idx == 0);
-        }
+        this->configureAudioBuses();
         ProcessSetup setup { kRealtime, kSample32, 4096, sampleRate };
         if (this->processor->setupProcessing(setup) != kResultOk || !this->data.prepare(*this->component, 4096, kSample32)) throw std::runtime_error("Cannot prepare plugin audio. Select another plugin and try again.");
         if (!this->data.numOutputs || this->data.outputs[0].numChannels < 1 || this->data.outputs[0].numChannels > 2) throw std::runtime_error("This audio connection needs a mono or stereo plugin output. Select a mono or stereo instrument or effect.");
@@ -88,7 +81,7 @@ public:
         this->data.processMode = kRealtime;
         this->data.symbolicSampleSize = kSample32;
         this->reportedLatency = this->processor->getLatencySamples();
-        std::cout << "READY " << this->reportedLatency << ' ' << this->processor->getTailSamples() << '\n' << std::flush;
+        this->writeProcessingStatus("READY");
     }
 
     ~Plugin() {
@@ -103,13 +96,14 @@ public:
 
     void render(std::istringstream& command) {
         this->checkLatency();
-        uint32_t frames = 0, noteCount = 0, parameterCount = 0, controlCount = 0;
+        uint32_t frames = 0, noteCount = 0, parameterCount = 0, controlCount = 0, inputCount = 0;
         int64 samplePosition = 0;
         double tempo = 0, quarterPosition = 0;
         int playing = 0;
-        if (!(command >> frames >> samplePosition >> tempo >> quarterPosition >> playing >> noteCount >> parameterCount >> controlCount) || frames < 1 || frames > 4096 || samplePosition < 0 || !std::isfinite(tempo) || tempo <= 0 || !std::isfinite(quarterPosition) || noteCount > 4096 || parameterCount > 4096 || controlCount > 4096 || (playing != 0 && playing != 1)) throw std::runtime_error("Cannot read the audio block. Reopen the plugin and try again.");
+        if (!(command >> frames >> samplePosition >> tempo >> quarterPosition >> playing >> noteCount >> parameterCount >> controlCount >> inputCount) || frames < 1 || frames > 4096 || samplePosition < 0 || !std::isfinite(tempo) || tempo <= 0 || !std::isfinite(quarterPosition) || noteCount > 4096 || parameterCount > 4096 || controlCount > 4096 || inputCount > 16 || (playing != 0 && playing != 1)) throw std::runtime_error("Cannot read the audio block. Use up to 4096 stereo frames and 16 auxiliary inputs, then reopen the plugin and try again.");
         std::vector<float> samples(frames * 2);
         readBytes(samples.data(), samples.size() * sizeof(float));
+        if (std::any_of(samples.begin(), samples.end(), [](float value) { return !std::isfinite(value); })) throw std::runtime_error("Cannot process non-finite audio samples. Send finite stereo audio and try again.");
         for (const auto direction : { kInput, kOutput }) {
             const int32 busCount = direction == kInput ? this->data.numInputs : this->data.numOutputs;
             auto* buses = direction == kInput ? this->data.inputs : this->data.outputs;
@@ -119,6 +113,18 @@ public:
                     auto* buffer = buses[idx].channelBuffers32[channel];
                     for (uint32_t frame = 0; frame < frames; frame++) buffer[frame] = direction == kInput && idx == 0 ? samples[frame * 2 + std::min(channel, 1)] : 0;
                 }
+            }
+        }
+        std::set<uint32_t> inputIndices;
+        for (uint32_t idx = 0; idx < inputCount; idx++) {
+            uint32_t busIndex = 0; readBytes(&busIndex, sizeof(busIndex));
+            const auto bus = std::find_if(this->audioInputBuses.begin(), this->audioInputBuses.end(), [busIndex](const AudioInputBus& candidate) { return candidate.index == busIndex && candidate.auxiliary; });
+            if (!busIndex || bus == this->audioInputBuses.end() || busIndex >= static_cast<uint32_t>(this->data.numInputs) || this->data.inputs[busIndex].numChannels != bus->channels || !inputIndices.insert(busIndex).second) throw std::runtime_error("Cannot use sidechain input \"" + std::to_string(busIndex) + "\". Select an available auxiliary input once, or remove that sidechain connection.");
+            std::vector<float> auxiliary(frames * 2); readBytes(auxiliary.data(), auxiliary.size() * sizeof(float));
+            if (std::any_of(auxiliary.begin(), auxiliary.end(), [](float value) { return !std::isfinite(value); })) throw std::runtime_error("Cannot process non-finite sidechain samples. Send finite stereo audio with the same frame count as the main input.");
+            for (uint32_t frame = 0; frame < frames; frame++) {
+                if (bus->channels == 1) this->data.inputs[busIndex].channelBuffers32[0][frame] = auxiliary[frame * 2] * 0.5f + auxiliary[frame * 2 + 1] * 0.5f;
+                else for (int32 channel = 0; channel < 2; channel++) this->data.inputs[busIndex].channelBuffers32[channel][frame] = auxiliary[frame * 2 + channel];
             }
         }
         this->events.clear();
@@ -238,6 +244,8 @@ public:
         this->active = false;
         this->events.clear(); this->parameters.clearQueue(); this->outputParameters.clearQueue();
         this->context = {}; this->data.numSamples = 0;
+        this->configureAudioBuses();
+        if (!this->data.prepare(*this->component, 4096, kSample32) || !this->data.numOutputs || this->data.outputs[0].numChannels < 1 || this->data.outputs[0].numChannels > 2) throw std::runtime_error("Cannot prepare this plugin's audio connections after reset. Select a plugin with a mono or stereo main output.");
         for (const auto direction : { kInput, kOutput }) {
             const int32 busCount = direction == kInput ? this->data.numInputs : this->data.numOutputs;
             auto* buses = direction == kInput ? this->data.inputs : this->data.outputs;
@@ -251,7 +259,7 @@ public:
         if (this->processor->setProcessing(true) != kResultOk) throw std::runtime_error("Cannot resume this plugin after resetting sound. Reopen the plugin and try again.");
         this->reportedLatency = this->processor->getLatencySamples();
         this->pitch->refresh();
-        std::cout << "OK " << this->reportedLatency << ' ' << this->processor->getTailSamples() << '\n' << std::flush;
+        this->writeProcessingStatus("OK");
     }
 
     void load(std::istringstream& command) {
@@ -306,6 +314,40 @@ public:
     }
 
 private:
+    struct AudioInputBus { uint32_t index; int32 channels; std::string name; bool auxiliary; };
+    void configureAudioBuses() {
+        this->audioInputBuses.clear();
+        const int32 inputCount = this->component->getBusCount(kAudio, kInput);
+        if (inputCount < 0 || inputCount > 64) throw std::runtime_error("Cannot read this plugin's audio inputs. Use a plugin with at most 64 input buses.");
+        for (const auto direction : { kInput, kOutput }) {
+            for (int32 idx = 0; idx < this->component->getBusCount(kAudio, direction); idx++) {
+                BusInfo info {};
+                if (this->component->getBusInfo(kAudio, direction, idx, info) != kResultOk) throw std::runtime_error("Cannot read the plugin audio connections. Reinstall the plugin or select another one.");
+                const bool ordinary = !(info.flags & BusInfo::kIsControlVoltage);
+                const bool supported = ordinary && info.channelCount >= 1 && info.channelCount <= 2;
+                const bool auxiliary = direction == kInput && idx > 0 && info.busType == kAux && supported;
+                const bool enabled = info.busType == kMain || auxiliary;
+                const auto activated = this->component->activateBus(kAudio, direction, idx, enabled);
+                if (direction == kInput && enabled && supported && activated == kResultOk) {
+                    info.name[127] = 0;
+                    this->audioInputBuses.push_back({ static_cast<uint32_t>(idx), info.channelCount, StringConvert::convert(info.name), info.busType == kAux });
+                }
+            }
+            for (int32 idx = 0; idx < this->component->getBusCount(kEvent, direction); idx++) this->component->activateBus(kEvent, direction, idx, idx == 0);
+        }
+    }
+    void writeProcessingStatus(const char* status) const {
+        std::ostringstream description; description.imbue(std::locale::classic()); description << '[';
+        for (size_t idx = 0; idx < this->audioInputBuses.size(); idx++) {
+            const auto& bus = this->audioInputBuses[idx];
+            if (idx) description << ',';
+            description << "{\"index\":" << bus.index << ",\"name\":" << jsonString(bus.name) << ",\"channels\":" << bus.channels << ",\"kind\":" << jsonString(bus.auxiliary ? "aux" : "main") << '}';
+        }
+        description << ']'; const auto bytes = description.str();
+        if (bytes.size() > 64 * 1024) throw std::runtime_error("The plugin returned too many audio input details. Select another plugin.");
+        std::cout << status << ' ' << this->reportedLatency << ' ' << this->processor->getTailSamples() << ' ' << bytes.size() << '\n';
+        std::cout.write(bytes.data(), bytes.size()); std::cout.flush();
+    }
     void orderEvents(std::vector<Event>& inputEvents) const {
         std::stable_sort(inputEvents.begin(), inputEvents.end(), [](const Event& first, const Event& second) { return first.sampleOffset < second.sampleOffset; });
         std::set<std::pair<int16, int32>> held;
@@ -369,6 +411,7 @@ private:
     ParameterChanges parameters;
     ParameterChanges outputParameters;
     ProcessContext context {};
+    std::vector<AudioInputBus> audioInputBuses;
     std::map<std::pair<int16, int32>, Event> activeNotes;
     bool keyBasedReleases = false;
     std::vector<Event> resetNotes;

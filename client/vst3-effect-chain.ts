@@ -1,9 +1,11 @@
 import { parseVst3Latency, parseVst3Tail, vst3InfiniteTail, type Vst3AudioBlock, type Vst3ParameterEvent } from "./vst3-audio";
 import type { Vst3State } from "./vst3-state";
+import type { Vst3AudioInputBus } from "./vst3-buses";
 
 export interface Vst3EffectConnection {
   readonly latencySamples: number;
   readonly tailSamples: number;
+  readonly audioInputBuses?: readonly Vst3AudioInputBus[];
   render(block: Vst3AudioBlock): Promise<Float32Array>;
   save(): Promise<Vst3State>;
   reset(): Promise<void>;

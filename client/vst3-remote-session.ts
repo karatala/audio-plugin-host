@@ -2,8 +2,9 @@ import { encodeVst3Render, decodeVst3Samples, parseVst3Latency, parseVst3Tail, t
 import { encodeVst3State, decodeVst3State, type Vst3State } from "./vst3-state";
 import { Vst3ProcessError } from "./vst3-errors";
 import { parseVst3PitchCapabilities, parseVst3PitchCapabilitiesHeader, type Vst3PitchCapabilities } from "./vst3-pitch";
+import { parseVst3AudioInputBuses, parseVst3AudioInputBusesHeader, validateVst3AudioInputs, Vst3AudioInputError, type Vst3AudioInputBus } from "./vst3-buses";
 
-export interface Vst3RemoteSessionInfo { endpoint: string; sessionId: string; latencySamples: number; tailSamples: number; pitchCapabilities: Vst3PitchCapabilities; retriesUsed?: number; }
+export interface Vst3RemoteSessionInfo { endpoint: string; sessionId: string; latencySamples: number; tailSamples: number; pitchCapabilities: Vst3PitchCapabilities; audioInputBuses: Vst3AudioInputBus[]; retriesUsed?: number; }
 
 export class Vst3RemoteSession {
   private closed = false;
@@ -12,15 +13,19 @@ export class Vst3RemoteSession {
   private currentLatency: number;
   private currentTail: number;
   private currentPitchCapabilities: Vst3PitchCapabilities;
+  private currentAudioInputBuses: Vst3AudioInputBus[];
   get latencySamples() { return this.currentLatency; }
   get tailSamples() { return this.currentTail; }
   get pitchCapabilities() { return this.currentPitchCapabilities; }
+  get audioInputBuses() { return this.currentAudioInputBuses.map(bus => ({ ...bus })); }
   constructor(private readonly info: Vst3RemoteSessionInfo, private readonly request: typeof fetch = globalThis.fetch.bind(globalThis)) {
     this.currentLatency = info.latencySamples;
     this.currentTail = parseVst3Tail(String(info.tailSamples));
     this.currentPitchCapabilities = parseVst3PitchCapabilities(info.pitchCapabilities);
+    this.currentAudioInputBuses = parseVst3AudioInputBuses(info.audioInputBuses);
   }
   async render(block: Vst3AudioBlock) {
+    validateVst3AudioInputs(block.inputs ?? [], block.samples.length / 2, this.currentAudioInputBuses);
     const response = await this.operation("POST", encodeVst3Render(block));
     try { return decodeVst3Samples(response, block.samples.length); }
     catch (error) { void this.close().catch(() => {}); throw error; }
@@ -41,15 +46,17 @@ export class Vst3RemoteSession {
     try {
       const response = await this.request(this.info.endpoint, { method, headers: { Authorization: `Bearer ${this.info.sessionId}`, "Content-Type": "application/octet-stream" }, body: bytes, signal: controller.signal, cache: "no-store" });
       if (!response.ok) {
+        if (response.status === 422 && response.headers.get("Content-Type")?.includes("application/json")) { const detail: unknown = await response.json(); if (detail && typeof detail === "object" && "invalidInputs" in detail && detail.invalidInputs === true && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) throw new Vst3AudioInputError(detail.error); }
         if (response.status === 502 && response.headers.get("Content-Type")?.includes("application/json")) { const detail: unknown = await response.json(); if (detail && typeof detail === "object" && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) throw "retryable" in detail && detail.retryable === true ? new Vst3ProcessError(detail.error) : new Error(detail.error); }
         throw new Error(method === "PUT" ? "Cannot restore this VST3 preset. Install the matching plugin version or choose another preset." : method === "PATCH" ? "Cannot reset this VST3 plugin. Reopen it and try again." : method === "GET" ? "Cannot save this VST3 preset. Keep the project open, reopen the plugin and try again." : "Cannot process audio with this VST3 plugin. Reopen it or select another plugin.");
       }
       const output = new Uint8Array(await response.arrayBuffer());
       if (this.closed) throw new Error("The plugin was closed. Reopen it before sending more audio.");
-      if (method === "PUT" || method === "PATCH") { this.currentLatency = parseVst3Latency(response.headers.get("X-VST3-Latency-Samples")); this.currentTail = parseVst3Tail(response.headers.get("X-VST3-Tail-Samples")); this.currentPitchCapabilities = parseVst3PitchCapabilitiesHeader(response.headers.get("X-VST3-Pitch-Capabilities")); }
+      if (method === "PUT" || method === "PATCH") { this.currentLatency = parseVst3Latency(response.headers.get("X-VST3-Latency-Samples")); this.currentTail = parseVst3Tail(response.headers.get("X-VST3-Tail-Samples")); this.currentPitchCapabilities = parseVst3PitchCapabilitiesHeader(response.headers.get("X-VST3-Pitch-Capabilities")); this.currentAudioInputBuses = parseVst3AudioInputBusesHeader(response.headers.get("X-VST3-Audio-Input-Buses")); }
       else if (method === "GET" && response.headers.has("X-VST3-Pitch-Capabilities")) this.currentPitchCapabilities = parseVst3PitchCapabilitiesHeader(response.headers.get("X-VST3-Pitch-Capabilities"));
       return output;
     } catch (error) {
+      if (error instanceof Vst3AudioInputError) throw error;
       const failure = controller.signal.aborted ? controller.signal.reason : error instanceof TypeError ? new Vst3ProcessError("Cannot reach the VST3 audio process. Reopen the plugin in the desktop application and try again.") : error;
       void this.close().catch(() => {});
       throw failure;

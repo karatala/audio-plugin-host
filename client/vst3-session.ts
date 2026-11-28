@@ -5,6 +5,7 @@ import type { Vst3State } from "./vst3-state";
 import { decodeVst3Parameters, isVst3ParameterValue, parseVst3EditorStatus, vst3MaxParameterBytes, type Vst3EditorStatus } from "./vst3-editor";
 import { Vst3ProcessError } from "./vst3-errors";
 import { parseVst3PitchCapabilitiesLine, type Vst3PitchCapabilities } from "./vst3-pitch";
+import { decodeVst3AudioInputBuses, validateVst3AudioInputs, vst3MaxAudioInputBusBytes, type Vst3AudioInputBus } from "./vst3-buses";
 export type { Vst3State } from "./vst3-state";
 
 export class Vst3RenderError extends Error {}
@@ -20,9 +21,11 @@ export class Vst3Session {
   private started = false;
   private currentLatency = 0;
   private currentTail = 0;
+  private currentAudioInputBuses: Vst3AudioInputBus[] = [];
   readonly ready: Promise<number>;
   get latencySamples() { return this.currentLatency; }
   get tailSamples() { return this.currentTail; }
+  get audioInputBuses() { return this.currentAudioInputBuses.map(bus => ({ ...bus })); }
   constructor(host: string, path: string, classId: string, sampleRate: number) {
     if (!/^[a-f0-9]{32}$/i.test(classId) || !Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) throw new Error("Cannot start the plugin. Select an existing VST3 class and a sample rate such as 48000 Hz.");
     this.child = spawn(host, ["--process", path, classId, String(sampleRate)], { stdio: "pipe", windowsHide: true });
@@ -36,10 +39,11 @@ export class Vst3Session {
     this.child.stdin.on("error", () => this.fail(new Vst3ProcessError("Cannot send audio to the plugin. Reopen it and try again.")));
     this.ready = this.operation(async () => {
       const line = await this.line();
-      const matched = /^READY (\d+) (\d+)$/.exec(line);
+      const matched = /^READY (\d+) (\d+) (\d+)$/.exec(line);
       if (!matched) throw new Error("The VST3 host could not start this plugin. Reopen it or select another plugin.");
       this.currentLatency = parseVst3Latency(matched[1]);
       this.currentTail = parseVst3Tail(matched[2]);
+      this.currentAudioInputBuses = await this.readAudioInputBuses(matched[3]);
       this.started = true;
       return this.currentLatency;
     });
@@ -65,6 +69,11 @@ export class Vst3Session {
     while (this.buffer.length < length) await this.wait();
     const result = Uint8Array.from(this.buffer.subarray(0, length)); this.buffer = this.buffer.subarray(length); return result;
   }
+  private async readAudioInputBuses(size: string) {
+    const length = Number(size);
+    if (!Number.isSafeInteger(length) || length < 2 || length > vst3MaxAudioInputBusBytes) throw new Error("Cannot read this plugin's audio inputs. Reopen the plugin with the matching audio host and try again.");
+    return decodeVst3AudioInputBuses(await this.bytes(length));
+  }
   private operation<Result>(action: () => Promise<Result>): Promise<Result> {
     const operation = this.queue.then(async () => {
       if (this.failure) throw this.failure;
@@ -78,7 +87,7 @@ export class Vst3Session {
   }
   render(block: Vst3AudioBlock): Promise<Float32Array> {
     let data: Uint8Array;
-    try { data = encodeVst3Render(block); } catch (error) { return Promise.reject(error); }
+    try { validateVst3AudioInputs(block.inputs ?? [], block.samples.length / 2, this.currentAudioInputBuses); data = encodeVst3Render(block); } catch (error) { return Promise.reject(error); }
     return this.operation(async () => {
       this.child.stdin.write(data);
       const reply = await this.line();
@@ -99,10 +108,11 @@ export class Vst3Session {
     if (state.component.length + state.controller.length > 64 * 1024 * 1024) return Promise.reject(new Error("Cannot load this plugin state. Select a state smaller than 64 MiB and try again."));
     return this.operation(async () => {
       this.child.stdin.write(`load ${state.component.length} ${state.controller.length}\n`); this.child.stdin.write(state.component); this.child.stdin.write(state.controller);
-      const matched = /^OK (\d+) (\d+)$/.exec(await this.line());
+      const matched = /^OK (\d+) (\d+) (\d+)$/.exec(await this.line());
       if (!matched) throw new Error("The plugin rejected its state. Install its matching version and try again.");
       this.currentLatency = parseVst3Latency(matched[1]);
       this.currentTail = parseVst3Tail(matched[2]);
+      this.currentAudioInputBuses = await this.readAudioInputBuses(matched[3]);
     });
   }
   reset(): Promise<void> {
@@ -110,9 +120,10 @@ export class Vst3Session {
       this.child.stdin.write("reset\n");
       const reply = await this.line();
       if (reply.startsWith("ERROR ")) { const detail: unknown = JSON.parse(reply.slice(6)); if (typeof detail === "string") throw new Vst3RenderError(detail); }
-      const matched = /^OK (\d+) (\d+)$/.exec(reply);
+      const matched = /^OK (\d+) (\d+) (\d+)$/.exec(reply);
       if (!matched) throw new Error("The plugin could not reset its sound. Reopen it and try again.");
       this.currentLatency = parseVst3Latency(matched[1]); this.currentTail = parseVst3Tail(matched[2]);
+      this.currentAudioInputBuses = await this.readAudioInputBuses(matched[3]);
     });
   }
   editor(action: "open" | "close" | "status"): Promise<Vst3EditorStatus> {
