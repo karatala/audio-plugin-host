@@ -4,12 +4,15 @@ import { once } from "node:events";
 import { resolve } from "node:path";
 import { probeVst3Plugin } from "../client/vst3-probe";
 import { Vst3Session } from "../client/vst3-session";
+import { Vst3ProcessError } from "../client/vst3-errors";
 
 const host = resolve(import.meta.dir, "../tmp/native/Release/audio-plugin-host.exe");
 const plugin = resolve(import.meta.dir, "../tmp/native/Release/audio-plugin-host-fixture.vst3");
 const nativeTest = process.platform === "win32" ? test : test.skip;
 const instrumentId = "52414348414E4154455354494E535452";
 const effectId = "52414348414E41544553544546464543";
+const midiInstrumentId = "ABCDEF019182FAEB596D636B73796E6A";
+const discreteInstrumentId = "56535456697461766974616C00000000";
 const block = (samples: Float32Array) => ({ samples, samplePosition: 0, quarterPosition: 0, tempo: 120, playing: true });
 
 nativeTest("native VST3 maps MIDI and applies expressions to independent notes at their offsets", async () => {
@@ -31,10 +34,62 @@ nativeTest("native VST3 reports unsupported expression instead of processing it 
   } finally { session.dispose(); }
 });
 
+nativeTest("native VST3 renders semitone bends through a verified nonlinear MIDI range without Note Expression", async () => {
+  const session = new Vst3Session(host, plugin, midiInstrumentId, 48000), reference = new Vst3Session(host, plugin, instrumentId, 48000);
+  try {
+    await Promise.all([session.ready, reference.ready]);
+    expect(await session.pitchCapabilities()).toEqual({ noteTuning: false, channelPitch: true });
+    expect(await reference.pitchCapabilities()).toEqual({ noteTuning: true, channelPitch: false });
+    const notes = [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 7, velocity: 1 }];
+    const expected = await reference.render({ ...block(new Float32Array(256)), notes, controls: [{ kind: "tuning", offset: 32, channel: 0, target: 7, value: 0.5 + 7 / 240 }, { kind: "tuning", offset: 64, channel: 0, target: 7, value: 0.5 - 3 / 240 }, { kind: "tuning", offset: 96, channel: 0, target: 7, value: 0.5 }] });
+    const actual = await session.render({ ...block(new Float32Array(256)), notes, controls: [{ kind: "pitch", offset: 32, channel: 0, target: 1600, value: 0.5 + 7 / 240 }, { kind: "pitch", offset: 64, channel: 0, target: 1600, value: 0.5 - 3 / 240 }, { kind: "pitch", offset: 96, channel: 0, target: 1600, value: 0.5 }] });
+    for (let idx = 0; idx < actual.length; idx++) expect(actual[idx]).toBeCloseTo(expected[idx], 6);
+    expect((await session.parameters()).find(parameter => parameter.id === 676106116)!.value).toBeCloseTo(256 / 576, 12);
+    await session.reset();
+    expect(await session.pitchCapabilities()).toEqual({ noteTuning: false, channelPitch: true });
+    await session.render({ ...block(new Float32Array(128)), controls: [{ kind: "pitch", offset: 0, channel: 0, target: 12000, value: 0.5 + 2 / 240 }] });
+    expect((await session.parameters()).find(parameter => parameter.id === 676106116)!.value).toBe(1);
+    await expect(session.render({ ...block(new Float32Array(128)), controls: [{ kind: "pitch", offset: 0, channel: 0, target: 12000, value: 0.5 + 25 / 240 }] })).rejects.toThrow("pitch bend accurately");
+  } finally { session.dispose(); reference.dispose(); }
+});
+
 nativeTest("native VST3 host discovers instrument and effect classes without starting audio", async () => {
   const classes = await probeVst3Plugin(host, plugin);
-  expect(classes.map(entry => entry.id)).toEqual([instrumentId, effectId]);
+  expect(classes.map(entry => entry.id)).toEqual([instrumentId, effectId, midiInstrumentId, discreteInstrumentId]);
   expect(classes[0].category).toContain("Instrument");
+});
+
+nativeTest("native VST3 verifies discrete pitch labels without a string parser and rejects MPE or member-channel guesses", async () => {
+  const session = new Vst3Session(host, plugin, discreteInstrumentId, 48000), reference = new Vst3Session(host, plugin, instrumentId, 48000), member = new Vst3Session(host, plugin, discreteInstrumentId, 48000);
+  try {
+    await Promise.all([session.ready, reference.ready, member.ready]);
+    expect(await session.pitchCapabilities()).toEqual({ noteTuning: false, channelPitch: true });
+    const expected = await reference.render({ ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 74, noteId: 1, velocity: 1 }] });
+    const actual = await session.render({ ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 1, velocity: 1 }], controls: [{ kind: "pitch", offset: 0, channel: 0, target: 1600, value: 0.5 + 5 / 240 }] });
+    for (let idx = 0; idx < actual.length; idx++) expect(actual[idx]).toBeCloseTo(expected[idx], 6);
+    expect((await session.parameters()).find(parameter => parameter.id === 51602)!.value).toBeCloseTo(16 / 48, 12);
+    await session.setParameter(52567, 1);
+    expect(await session.pitchCapabilities()).toEqual({ noteTuning: false, channelPitch: false });
+    await expect(session.render({ ...block(new Float32Array(128)), controls: [{ kind: "pitch", offset: 0, channel: 0, target: 1600, value: 0.5 }] })).rejects.toThrow("pitch bend accurately");
+    await expect(member.render({ ...block(new Float32Array(128)), controls: [{ kind: "pitch", offset: 0, channel: 1, target: 1600, value: 0.5 }] })).rejects.toThrow("pitch bend accurately");
+  } finally { session.dispose(); reference.dispose(); member.dispose(); }
+});
+
+nativeTest("native VST3 state load clears deferred DSP state before the first attack without advancing audio", async () => {
+  const session = new Vst3Session(host, plugin, instrumentId, 48000), reference = new Vst3Session(host, plugin, instrumentId, 48000);
+  try {
+    await Promise.all([session.ready, reference.ready]);
+    const saved = await session.save();
+    await session.setParameter(17, 0.75);
+    await session.load(saved);
+    expect(await session.save()).toEqual(saved);
+    const attack = { ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 1, velocity: 1 }] };
+    expect(await session.render(attack)).toEqual(await reference.render(attack));
+    const continuation = { ...block(new Float32Array(256)), samplePosition: 128, quarterPosition: 128 / 48000 * 2 };
+    const actual = await session.render(continuation), expected = await reference.render(continuation);
+    expect(actual).toEqual(expected);
+    expect(actual.some(value => value !== 0)).toBe(true);
+  } finally { session.dispose(); reference.dispose(); }
 });
 
 nativeTest("native VST3 effect processes stereo and restores independent instance state", async () => {
@@ -163,12 +218,13 @@ nativeTest("a terminated host or stalled response leaves another plugin process 
       const exited = once(child, "exit");
       if (mode === "exit") {
         child.kill(); await exited;
-        await expect(failed.reset()).rejects.toThrow();
+        await expect(failed.reset()).rejects.toBeInstanceOf(Vst3ProcessError);
       } else {
         child.stdout.pause();
         let responseDeadline = 0;
         globalThis.setTimeout = ((handler, delay, ...parameters) => { if (delay === 30000) responseDeadline = delay; return originalTimeout(handler, delay === 30000 ? 20 : delay, ...parameters); }) as typeof setTimeout;
-        await expect(failed.reset()).rejects.toThrow("did not respond within 30 seconds");
+        const failure = await failed.reset().catch(error => error);
+        expect(failure).toBeInstanceOf(Vst3ProcessError); expect(failure.message).toContain("did not respond within 30 seconds");
         globalThis.setTimeout = originalTimeout; child.stdout.resume();
         await exited; expect(responseDeadline).toBe(30000);
       }

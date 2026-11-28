@@ -11,6 +11,7 @@
 #include "pluginterfaces/vst/ivstnoteexpression.h"
 #include "host-input.h"
 #include "plugin-editor.h"
+#include "plugin-pitch.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -60,6 +61,7 @@ public:
         if (!this->provider || !this->provider->initialize()) throw std::runtime_error("Cannot start this VST3 instrument or effect. Select another plugin or reinstall this one.");
         this->component = this->provider->getComponentPtr();
         this->controller = this->provider->getControllerPtr();
+        this->pitch = std::make_unique<PluginPitch>(this->controller, classId);
         this->editor = owned(new PluginEditor(this->controller));
         this->processor = U::cast<IAudioProcessor>(this->component);
         if (!this->processor || this->processor->canProcessSampleSize(kSample32) != kResultTrue) throw std::runtime_error("This plugin cannot process float32 audio. Select a plugin that supports float32 processing.");
@@ -144,7 +146,8 @@ public:
         for (uint32_t idx = 0; idx < controlCount; idx++) {
             uint32_t fields[4]; double value = 0;
             readBytes(fields, sizeof(fields)); readBytes(&value, sizeof(value));
-            if (fields[0] > 2 || fields[1] >= frames || fields[2] > 15 || fields[3] > (fields[0] == 0 ? 129u : 0x7fffffffu) || !std::isfinite(value) || value < 0 || value > 1) throw std::runtime_error("Cannot read plugin expression. Use a value from 0 to 1, for example 0.5, and try again.");
+            if (fields[0] > 3 || fields[1] >= frames || fields[2] > 15 || fields[3] > (fields[0] == 0 ? 129u : fields[0] == 3 ? 12000u : 0x7fffffffu) || !std::isfinite(value) || value < 0 || value > 1) throw std::runtime_error("Cannot read plugin expression. Use a value from 0 to 1, for example 0.5, and try again.");
+            if (fields[0] == 3) { this->pitch->addChannelPitch(this->parameters, static_cast<int16>(fields[2]), static_cast<int32>(fields[1]), fields[3], value); continue; }
             if (fields[0] == 0) {
                 const auto mapping = U::cast<IMidiMapping>(this->controller);
                 ParamID parameter = 0;
@@ -222,20 +225,21 @@ public:
         this->active = true;
         if (this->processor->setProcessing(true) != kResultOk) throw std::runtime_error("Cannot resume this plugin after resetting sound. Reopen the plugin and try again.");
         this->reportedLatency = this->processor->getLatencySamples();
+        this->pitch->refresh();
         std::cout << "OK " << this->reportedLatency << ' ' << this->processor->getTailSamples() << '\n' << std::flush;
     }
 
     void load(std::istringstream& command) {
         uint32_t componentSize = 0, controllerSize = 0;
         if (!(command >> componentSize >> controllerSize) || uint64_t(componentSize) + controllerSize > 64 * 1024 * 1024) throw std::runtime_error("Cannot read the plugin state. Select a complete state smaller than 64 MiB and try again.");
+        this->flushEditorChanges();
         ResizableMemoryIBStream componentState, controllerState;
         std::vector<uint8> bytes(componentSize); readBytes(bytes.data(), bytes.size()); componentState.write(bytes.data(), componentSize, nullptr); componentState.rewind();
         if (this->component->setState(&componentState) != kResultOk) throw std::runtime_error("The plugin rejected its saved state. Install the matching plugin version and try again.");
         if (this->controller) { componentState.rewind(); this->controller->setComponentState(&componentState); }
         bytes.resize(controllerSize); readBytes(bytes.data(), bytes.size()); controllerState.write(bytes.data(), controllerSize, nullptr); controllerState.rewind();
         if (controllerSize && this->controller && this->controller->setState(&controllerState) != kResultOk) throw std::runtime_error("The plugin rejected its controller settings. Install the matching plugin version and try again.");
-        this->reportedLatency = this->processor->getLatencySamples();
-        std::cout << "OK " << this->reportedLatency << ' ' << this->processor->getTailSamples() << '\n' << std::flush;
+        this->reset();
     }
 
     void edit(std::istringstream& command) {
@@ -265,6 +269,11 @@ public:
         std::cout << "PARAMETERS " << bytes.size() << '\n'; std::cout.write(bytes.data(), bytes.size()); std::cout.flush();
     }
 
+    void describePitch() {
+        this->pitch->refresh();
+        std::cout << "PITCH " << (this->pitch->supportsNoteTuning() ? 1 : 0) << ' ' << (this->pitch->supportsChannelPitch() ? 1 : 0) << '\n' << std::flush;
+    }
+
     void setParameter(std::istringstream& command) {
         uint32 id = 0; double value = 0;
         if (!(command >> id >> value) || !this->editor->setParameter(id, value)) throw std::runtime_error("Cannot change this plugin parameter. Select an editable parameter and a value from 0 to 1, for example 0.5.");
@@ -288,6 +297,7 @@ private:
     IPtr<IEditController> controller;
     IPtr<IAudioProcessor> processor;
     IPtr<PluginEditor> editor;
+    std::unique_ptr<PluginPitch> pitch;
     HostProcessData data;
     EventList events { 8192 };
     ParameterChanges parameters;
@@ -333,6 +343,7 @@ int run(const std::vector<std::string>& arguments) {
         }
         else if (operation == "editor") plugin.edit(command);
         else if (operation == "parameters") plugin.describeParameters();
+        else if (operation == "pitch-capabilities") plugin.describePitch();
         else if (operation == "parameter") plugin.setParameter(command);
         else if (operation == "close") return 0;
         else throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");

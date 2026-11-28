@@ -6,10 +6,13 @@
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivstnoteexpression.h"
 #include "public.sdk/source/common/pluginview.h"
+#include "public.sdk/source/vst/utility/stringconvert.h"
 #include <cmath>
 #include <map>
 #include <deque>
 #include <cstring>
+#include <locale>
+#include <sstream>
 #if defined(_WIN32)
 #include <windows.h>
 #endif
@@ -20,6 +23,11 @@ using namespace Steinberg::Vst;
 const FUID instrumentId(0x52414348, 0x414E4154, 0x45535449, 0x4E535452);
 const FUID effectId(0x52414348, 0x414E4154, 0x45535445, 0x46464543);
 const FUID controllerId(0x52414348, 0x414E4154, 0x45535443, 0x4F4E5452);
+// Test-only identity exercises the verified Magical 8bit range adapter. Never distribute this fixture.
+const FUID midiInstrumentId(0xABCDEF01, 0x9182FAEB, 0x596D636B, 0x73796E6A);
+const FUID midiControllerId(0x52414348, 0x414E4154, 0x4553544D, 0x49444943);
+const FUID discreteInstrumentId(0x56535456, 0x69746176, 0x6974616C, 0x00000000);
+const FUID discreteControllerId(0x52414348, 0x414E4154, 0x45535444, 0x49534352);
 
 #if defined(_WIN32)
 class FixtureView final : public CPluginView {
@@ -54,13 +62,21 @@ private:
 
 class FixtureController final : public EditController, public IMidiMapping, public INoteExpressionController {
 public:
+    explicit FixtureController(bool midiOnly = false, bool discretePitch = false) : midiOnly(midiOnly), discretePitch(discretePitch) {}
     static FUnknown* create(void*) { return static_cast<IEditController*>(new FixtureController()); }
+    static FUnknown* createMidi(void*) { return static_cast<IEditController*>(new FixtureController(true)); }
+    static FUnknown* createDiscrete(void*) { return static_cast<IEditController*>(new FixtureController(true, true)); }
     tresult PLUGIN_API initialize(FUnknown* context) override {
         const auto result = EditController::initialize(context);
         if (result != kResultOk) return result;
         this->parameters.addParameter(STR16("Gain"), STR16(""), 0, 0.25, ParameterInfo::kCanAutomate, 17);
         this->parameters.addParameter(STR16("Editor attached"), STR16(""), 1, 0, ParameterInfo::kIsReadOnly, 20);
         this->parameters.addParameter(STR16("Editor attachment count"), STR16(""), 100, 0, ParameterInfo::kIsReadOnly, 21);
+        if (this->midiOnly && !this->discretePitch) this->parameters.addParameter(STR16("Bend Range"), STR16(""), 0, 4.0 / 576, ParameterInfo::kCanAutomate, 676106116);
+        if (this->discretePitch) {
+            this->parameters.addParameter(STR16("Pitch Bend Range"), STR16(""), 48, 2.0 / 48, ParameterInfo::kCanAutomate, 51602);
+            this->parameters.addParameter(STR16("MPE Enabled"), STR16(""), 1, 0, ParameterInfo::kCanAutomate, 52567);
+        }
         return kResultOk;
     }
     tresult PLUGIN_API setComponentState(IBStream* state) override {
@@ -78,27 +94,44 @@ public:
         if (bus != 0 || channel != 0 || (controller != 1 && controller != 129)) return kResultFalse;
         parameter = controller == 1 ? 17 : 18; return kResultOk;
     }
-    int32 PLUGIN_API getNoteExpressionCount(int32 bus, int16 channel) override { return bus == 0 && channel == 0 ? 2 : 0; }
+    int32 PLUGIN_API getNoteExpressionCount(int32 bus, int16 channel) override { return !this->midiOnly && bus == 0 && channel == 0 ? 2 : 0; }
     tresult PLUGIN_API getNoteExpressionInfo(int32 bus, int16 channel, int32 index, NoteExpressionTypeInfo& info) override {
-        if (bus != 0 || channel != 0 || index < 0 || index > 1) return kResultFalse;
+        if (this->midiOnly || bus != 0 || channel != 0 || index < 0 || index > 1) return kResultFalse;
         info = {}; info.typeId = index == 0 ? kVolumeTypeID : kTuningTypeID;
         info.valueDesc = { index == 0 ? 0.25 : 0.5, 0, 1, 0 }; return kResultOk;
     }
     tresult PLUGIN_API getNoteExpressionStringByValue(int32, int16, NoteExpressionTypeID, NoteExpressionValue, String128) override { return kNotImplemented; }
     tresult PLUGIN_API getNoteExpressionValueByString(int32, int16, NoteExpressionTypeID, const TChar*, NoteExpressionValue&) override { return kNotImplemented; }
+    tresult PLUGIN_API getParamStringByValue(ParamID id, ParamValue value, String128 text) override {
+        if (id == 51602 && this->discretePitch) { StringConvert::convert(std::to_string(std::lround(value * 48)) + " semitones", text); return kResultOk; }
+        if (id != 676106116 || !this->midiOnly) return EditController::getParamStringByValue(id, value, text);
+        StringConvert::convert(std::to_string(std::sqrt(value) * 24), text); return kResultOk;
+    }
+    tresult PLUGIN_API getParamValueByString(ParamID id, TChar* text, ParamValue& value) override {
+        if (id == 51602 && this->discretePitch) return kNotImplemented;
+        if (id != 676106116 || !this->midiOnly) return EditController::getParamValueByString(id, text, value);
+        std::istringstream parsed(StringConvert::convert(text)); parsed.imbue(std::locale::classic()); double semitones = 0;
+        if (!(parsed >> semitones) || semitones < 1 || semitones > 24) return kResultFalse;
+        value = semitones * semitones / 576; return kResultOk;
+    }
     OBJ_METHODS(FixtureController, EditController)
     DEFINE_INTERFACES
         DEF_INTERFACE(IMidiMapping)
         DEF_INTERFACE(INoteExpressionController)
     END_DEFINE_INTERFACES(EditController)
     REFCOUNT_METHODS(EditController)
+private:
+    bool midiOnly;
+    bool discretePitch;
 };
 
 class Fixture final : public AudioEffect {
 public:
-    explicit Fixture(bool instrument) : instrument(instrument) { this->setControllerClass(controllerId); }
+    explicit Fixture(bool instrument, bool midiOnly = false, bool discretePitch = false) : instrument(instrument) { this->setControllerClass(discretePitch ? discreteControllerId : midiOnly ? midiControllerId : controllerId); }
     static FUnknown* createInstrument(void*) { return static_cast<IAudioProcessor*>(new Fixture(true)); }
     static FUnknown* createEffect(void*) { return static_cast<IAudioProcessor*>(new Fixture(false)); }
+    static FUnknown* createMidi(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true)); }
+    static FUnknown* createDiscrete(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true, true)); }
     tresult PLUGIN_API initialize(FUnknown* context) override {
         const auto result = AudioEffect::initialize(context);
         if (result != kResultOk) return result;
@@ -108,13 +141,13 @@ public:
     }
     tresult PLUGIN_API canProcessSampleSize(int32 size) override { return size == kSample32 ? kResultTrue : kResultFalse; }
     tresult PLUGIN_API setProcessing(TBool) override { return kResultOk; }
-    tresult PLUGIN_API setActive(TBool state) override { if (!state) { this->voices.clear(); this->delayLine.assign(static_cast<size_t>(this->latency) * 2, 0); this->bend = 0; } return AudioEffect::setActive(state); }
+    tresult PLUGIN_API setActive(TBool state) override { if (!state) { this->voices.clear(); this->delayLine.assign(static_cast<size_t>(this->latency) * 2, 0); this->bend = 0; this->deferredStateClear = false; } return AudioEffect::setActive(state); }
     uint32 PLUGIN_API getLatencySamples() override { return this->latency; }
     tresult PLUGIN_API getState(IBStream* state) override { if (state->write(&this->gain, sizeof(this->gain), nullptr) != kResultOk) return kResultFalse; return state->write(&this->latency, sizeof(this->latency), nullptr); }
     tresult PLUGIN_API setState(IBStream* state) override {
         uint32 latency = 0;
         if (state->read(&this->gain, sizeof(this->gain), nullptr) != kResultOk || state->read(&latency, sizeof(latency), nullptr) != kResultOk || latency > 8192) return kResultFalse;
-        this->setLatency(latency); return kResultOk;
+        this->setLatency(latency); this->deferredStateClear = true; return kResultOk;
     }
     tresult PLUGIN_API process(ProcessData& data) override {
         if (!data.numSamples) { this->applyParameters(data, 0); return kResultOk; }
@@ -137,7 +170,7 @@ public:
             double sample = 0;
             if (this->instrument) for (auto& entry : this->voices) {
                 auto& voice = entry.second;
-                voice.phase += 440.0 * std::pow(2.0, (voice.pitch - 69 + voice.tuning + voice.expression + this->bend) / 12.0) / this->processSetup.sampleRate;
+                voice.phase += 440.0 * std::pow(2.0, (voice.pitch - 69 + voice.tuning + voice.expression + this->bend * this->bendRange) / 12.0) / this->processSetup.sampleRate;
                 voice.phase -= std::floor(voice.phase);
                 sample += std::sin(voice.phase * 6.283185307179586) * voice.velocity * voice.gain * this->gain;
             }
@@ -146,6 +179,7 @@ public:
                 data.outputs[0].channelBuffers32[channel][frame] = this->delayLine.front(); this->delayLine.pop_front();
             }
         }
+        if (this->deferredStateClear) { this->voices.clear(); this->deferredStateClear = false; }
         data.outputs[0].silenceFlags = 0; return kResultOk;
     }
 private:
@@ -156,7 +190,9 @@ private:
                 int32 offset = 0; ParamValue value = 0; queue->getPoint(point, offset, value);
                 if (offset != frame) continue;
                 if (queue->getParameterId() == 17) this->gain = static_cast<float>(value);
-                if (queue->getParameterId() == 18) this->bend = (value - 0.5) * 4;
+                if (queue->getParameterId() == 18) this->bend = (value - 0.5) * 2;
+                if (queue->getParameterId() == 676106116) this->bendRange = std::sqrt(value) * 24;
+                if (queue->getParameterId() == 51602) this->bendRange = value * 48;
                 if (queue->getParameterId() == 19) this->setLatency(static_cast<uint32>(value * 128));
             }
         }
@@ -167,6 +203,8 @@ private:
     bool instrument;
     float gain = 0.25f;
     double bend = 0;
+    double bendRange = 2;
+    bool deferredStateClear = false;
     struct Voice { int16 pitch; double phase; float velocity; double gain; double tuning; double expression; };
     std::map<int32, Voice> voices;
 };
@@ -175,5 +213,9 @@ private:
 BEGIN_FACTORY_DEF("Rachana Tests", "", "")
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::instrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createInstrument)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::effectId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test Effect", 0, "Fx", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createEffect)
+DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::midiInstrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test MIDI Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createMidi)
+DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::discreteInstrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test Discrete Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createDiscrete)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::controllerId), Steinberg::PClassInfo::kManyInstances, kVstComponentControllerClass, "Rachana Test Controller", 0, "", "1.0.0", kVstVersionString, RachanaAudioTest::FixtureController::create)
+DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::midiControllerId), Steinberg::PClassInfo::kManyInstances, kVstComponentControllerClass, "Rachana Test MIDI Controller", 0, "", "1.0.0", kVstVersionString, RachanaAudioTest::FixtureController::createMidi)
+DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::discreteControllerId), Steinberg::PClassInfo::kManyInstances, kVstComponentControllerClass, "Rachana Test Discrete Controller", 0, "", "1.0.0", kVstVersionString, RachanaAudioTest::FixtureController::createDiscrete)
 END_FACTORY

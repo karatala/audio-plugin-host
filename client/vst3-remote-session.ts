@@ -1,7 +1,9 @@
 import { encodeVst3Render, decodeVst3Samples, parseVst3Latency, parseVst3Tail, type Vst3AudioBlock } from "./vst3-audio";
 import { encodeVst3State, decodeVst3State, type Vst3State } from "./vst3-state";
+import { Vst3ProcessError } from "./vst3-errors";
+import { parseVst3PitchCapabilities, parseVst3PitchCapabilitiesHeader, type Vst3PitchCapabilities } from "./vst3-pitch";
 
-export interface Vst3RemoteSessionInfo { endpoint: string; sessionId: string; latencySamples: number; tailSamples: number; }
+export interface Vst3RemoteSessionInfo { endpoint: string; sessionId: string; latencySamples: number; tailSamples: number; pitchCapabilities: Vst3PitchCapabilities; retriesUsed?: number; }
 
 export class Vst3RemoteSession {
   private closed = false;
@@ -9,11 +11,14 @@ export class Vst3RemoteSession {
   private closing: Promise<void> | null = null;
   private currentLatency: number;
   private currentTail: number;
+  private currentPitchCapabilities: Vst3PitchCapabilities;
   get latencySamples() { return this.currentLatency; }
   get tailSamples() { return this.currentTail; }
+  get pitchCapabilities() { return this.currentPitchCapabilities; }
   constructor(private readonly info: Vst3RemoteSessionInfo, private readonly request: typeof fetch = globalThis.fetch.bind(globalThis)) {
     this.currentLatency = info.latencySamples;
     this.currentTail = parseVst3Tail(String(info.tailSamples));
+    this.currentPitchCapabilities = parseVst3PitchCapabilities(info.pitchCapabilities);
   }
   async render(block: Vst3AudioBlock) {
     const response = await this.operation("POST", encodeVst3Render(block));
@@ -32,19 +37,20 @@ export class Vst3RemoteSession {
     if (this.pending) throw new Error("The previous plugin audio block is still pending. Wait for its response before sending the next block.");
     const controller = new AbortController();
     this.pending = controller;
-    const timeout = setTimeout(() => controller.abort(new Error("The VST3 plugin did not respond within 30 seconds. Reopen it or select another plugin.")), 30000);
+    const timeout = setTimeout(() => controller.abort(new Vst3ProcessError("The VST3 plugin did not respond within 30 seconds. Reopen it or select another plugin.")), 30000);
     try {
       const response = await this.request(this.info.endpoint, { method, headers: { Authorization: `Bearer ${this.info.sessionId}`, "Content-Type": "application/octet-stream" }, body: bytes, signal: controller.signal, cache: "no-store" });
       if (!response.ok) {
-        if (response.status === 502 && response.headers.get("Content-Type")?.includes("application/json")) { const detail: unknown = await response.json(); if (detail && typeof detail === "object" && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) throw new Error(detail.error); }
+        if (response.status === 502 && response.headers.get("Content-Type")?.includes("application/json")) { const detail: unknown = await response.json(); if (detail && typeof detail === "object" && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) throw "retryable" in detail && detail.retryable === true ? new Vst3ProcessError(detail.error) : new Error(detail.error); }
         throw new Error(method === "PUT" ? "Cannot restore this VST3 preset. Install the matching plugin version or choose another preset." : method === "PATCH" ? "Cannot reset this VST3 plugin. Reopen it and try again." : method === "GET" ? "Cannot save this VST3 preset. Keep the project open, reopen the plugin and try again." : "Cannot process audio with this VST3 plugin. Reopen it or select another plugin.");
       }
       const output = new Uint8Array(await response.arrayBuffer());
       if (this.closed) throw new Error("The plugin was closed. Reopen it before sending more audio.");
-      if (method === "PUT" || method === "PATCH") { this.currentLatency = parseVst3Latency(response.headers.get("X-VST3-Latency-Samples")); this.currentTail = parseVst3Tail(response.headers.get("X-VST3-Tail-Samples")); }
+      if (method === "PUT" || method === "PATCH") { this.currentLatency = parseVst3Latency(response.headers.get("X-VST3-Latency-Samples")); this.currentTail = parseVst3Tail(response.headers.get("X-VST3-Tail-Samples")); this.currentPitchCapabilities = parseVst3PitchCapabilitiesHeader(response.headers.get("X-VST3-Pitch-Capabilities")); }
+      else if (method === "GET" && response.headers.has("X-VST3-Pitch-Capabilities")) this.currentPitchCapabilities = parseVst3PitchCapabilitiesHeader(response.headers.get("X-VST3-Pitch-Capabilities"));
       return output;
     } catch (error) {
-      const failure = controller.signal.aborted ? controller.signal.reason : error instanceof TypeError ? new Error("Cannot reach the VST3 audio process. Reopen the plugin in the desktop application and try again.") : error;
+      const failure = controller.signal.aborted ? controller.signal.reason : error instanceof TypeError ? new Vst3ProcessError("Cannot reach the VST3 audio process. Reopen the plugin in the desktop application and try again.") : error;
       void this.close().catch(() => {});
       throw failure;
     } finally { clearTimeout(timeout); this.pending = null; }

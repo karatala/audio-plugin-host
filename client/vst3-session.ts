@@ -3,6 +3,8 @@ import { encodeVst3Render, decodeVst3Samples, parseVst3Latency, parseVst3Tail, t
 export type { Vst3AudioBlock, Vst3NoteEvent, Vst3ParameterEvent } from "./vst3-audio";
 import type { Vst3State } from "./vst3-state";
 import { decodeVst3Parameters, isVst3ParameterValue, parseVst3EditorStatus, vst3MaxParameterBytes, type Vst3EditorStatus } from "./vst3-editor";
+import { Vst3ProcessError } from "./vst3-errors";
+import { parseVst3PitchCapabilitiesLine, type Vst3PitchCapabilities } from "./vst3-pitch";
 export type { Vst3State } from "./vst3-state";
 
 export class Vst3RenderError extends Error {}
@@ -15,6 +17,7 @@ export class Vst3Session {
   private errors = "";
   private queue: Promise<unknown> = Promise.resolve();
   private closed = false;
+  private started = false;
   private currentLatency = 0;
   private currentTail = 0;
   readonly ready: Promise<number>;
@@ -29,14 +32,15 @@ export class Vst3Session {
     });
     this.child.stderr.on("data", (data: Buffer) => { this.errors = (this.errors + data.toString("utf8")).slice(-4096); });
     this.child.on("error", () => this.fail(new Error("Cannot start the VST3 host. Build or install audio-plugin-host, then try again.")));
-    this.child.on("exit", () => this.fail(new Error(this.errors.trim() || "The VST3 plugin stopped. Reopen it or select another plugin.")));
-    this.child.stdin.on("error", () => this.fail(new Error("Cannot send audio to the plugin. Reopen it and try again.")));
+    this.child.on("exit", (code, signal) => { const detail = this.errors.trim() || "The VST3 plugin stopped. Reopen it or select another plugin."; this.fail(this.started || signal || code !== null && code !== 0 && code !== 1 ? new Vst3ProcessError(detail) : new Error(detail)); });
+    this.child.stdin.on("error", () => this.fail(new Vst3ProcessError("Cannot send audio to the plugin. Reopen it and try again.")));
     this.ready = this.operation(async () => {
       const line = await this.line();
       const matched = /^READY (\d+) (\d+)$/.exec(line);
       if (!matched) throw new Error("The VST3 host could not start this plugin. Reopen it or select another plugin.");
       this.currentLatency = parseVst3Latency(matched[1]);
       this.currentTail = parseVst3Tail(matched[2]);
+      this.started = true;
       return this.currentLatency;
     });
     void this.ready.catch(() => {});
@@ -64,7 +68,7 @@ export class Vst3Session {
   private operation<Result>(action: () => Promise<Result>): Promise<Result> {
     const operation = this.queue.then(async () => {
       if (this.failure) throw this.failure;
-      const timeout = setTimeout(() => this.fail(new Error("The VST3 plugin did not respond within 30 seconds. Reopen it or select another plugin.")), 30000);
+      const timeout = setTimeout(() => this.fail(new Vst3ProcessError("The VST3 plugin did not respond within 30 seconds. Reopen it or select another plugin.")), 30000);
       try { return await action(); }
       catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error; }
       finally { clearTimeout(timeout); }
@@ -114,6 +118,9 @@ export class Vst3Session {
   editor(action: "open" | "close" | "status"): Promise<Vst3EditorStatus> {
     if (!["open", "close", "status"].includes(action)) return Promise.reject(new Error("Cannot change the plugin window. Use open, close or status and try again."));
     return this.operation(async () => { this.child.stdin.write(`editor ${action}\n`); return parseVst3EditorStatus(await this.line()); });
+  }
+  pitchCapabilities(): Promise<Vst3PitchCapabilities> {
+    return this.operation(async () => { this.child.stdin.write("pitch-capabilities\n"); return parseVst3PitchCapabilitiesLine(await this.line()); });
   }
   parameters() {
     return this.operation(async () => {
