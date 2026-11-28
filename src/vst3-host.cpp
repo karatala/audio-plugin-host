@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <locale>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -63,6 +64,7 @@ public:
         this->component = this->provider->getComponentPtr();
         this->controller = this->provider->getControllerPtr();
         this->pitch = std::make_unique<PluginPitch>(this->controller, classId);
+        this->keyBasedReleases = !this->pitch->supportsNoteTuning() && (classId == "ABCDEF019182FAEB596D636B73796E6A" || classId == "56535456697461766974616C00000000" || classId == "ABCDEF019182FAEB566D624153675854");
         this->editor = owned(new PluginEditor(this->controller));
         this->processor = U::cast<IAudioProcessor>(this->component);
         if (!this->processor || this->processor->canProcessSampleSize(kSample32) != kResultTrue) throw std::runtime_error("This plugin cannot process float32 audio. Select a plugin that supports float32 processing.");
@@ -171,14 +173,32 @@ public:
             event.noteExpressionValue = { type, static_cast<int32>(fields[3]), value };
             inputEvents.push_back(event);
         }
-        std::stable_sort(inputEvents.begin(), inputEvents.end(), [](const Event& first, const Event& second) {
-            if (first.sampleOffset != second.sampleOffset) return first.sampleOffset < second.sampleOffset;
-            const int firstRank = first.type == Event::kNoteOnEvent ? 0 : first.type == Event::kNoteOffEvent ? 2 : 1;
-            const int secondRank = second.type == Event::kNoteOnEvent ? 0 : second.type == Event::kNoteOffEvent ? 2 : 1;
-            return firstRank < secondRank;
-        });
+        this->orderEvents(inputEvents);
         for (auto& event : this->resetNotes) if (this->events.addEvent(event) != kResultOk) throw std::runtime_error("Too many plugin notes in one audio block. Reduce the notes in this passage and try again.");
-        for (auto& event : inputEvents) if (this->events.addEvent(event) != kResultOk) throw std::runtime_error("Too many plugin notes in one audio block. Reduce the notes in this passage and try again.");
+        auto nextNotes = this->activeNotes;
+        bool hasPlayedNotes = this->hasPlayedNotes;
+        for (auto& event : inputEvents) {
+            bool forward = true;
+            if (event.type == Event::kNoteOnEvent) {
+                if (this->keyBasedReleases) for (const auto& held : nextNotes) if (held.second.noteOff.channel == event.noteOn.channel && held.second.noteOff.pitch == event.noteOn.pitch) {
+                    auto release = held.second; release.sampleOffset = event.sampleOffset;
+                    if (this->events.addEvent(release) != kResultOk) throw std::runtime_error("Too many plugin notes in one audio block. Reduce the notes in this passage and try again.");
+                    break;
+                }
+                Event release {}; release.type = Event::kNoteOffEvent; release.noteOff = { event.noteOn.channel, event.noteOn.pitch, 0, event.noteOn.noteId, event.noteOn.tuning };
+                nextNotes[{ event.noteOn.channel, event.noteOn.noteId }] = release; hasPlayedNotes = true;
+            } else if (event.type == Event::kNoteOffEvent) {
+                const auto previous = nextNotes.find({ event.noteOff.channel, event.noteOff.noteId });
+                if (this->keyBasedReleases) {
+                    forward = previous != nextNotes.end();
+                    if (forward) for (const auto& held : nextNotes) {
+                        if (held.first != previous->first && held.second.noteOff.channel == previous->second.noteOff.channel && held.second.noteOff.pitch == previous->second.noteOff.pitch) { forward = false; break; }
+                    }
+                }
+                if (previous != nextNotes.end()) nextNotes.erase(previous);
+            }
+            if (forward && this->events.addEvent(event) != kResultOk) throw std::runtime_error("Too many plugin notes in one audio block. Reduce the notes in this passage and try again.");
+        }
         this->data.numSamples = static_cast<int32>(frames);
         this->context.sampleRate = this->sampleRate;
         this->context.projectTimeSamples = samplePosition;
@@ -187,13 +207,7 @@ public:
         this->context.state = ProcessContext::kProjectTimeMusicValid | ProcessContext::kTempoValid | (playing ? ProcessContext::kPlaying : 0);
         if (this->processor->process(this->data) != kResultOk) throw std::runtime_error("The plugin could not process this audio block. Reopen it or select another plugin.");
         this->resetNotes.clear();
-        for (const auto& event : inputEvents) {
-            if (event.type == Event::kNoteOnEvent) {
-                Event release {}; release.type = Event::kNoteOffEvent; release.noteOff = { event.noteOn.channel, event.noteOn.pitch, 0, event.noteOn.noteId, event.noteOn.tuning };
-                this->activeNotes[{ event.noteOn.channel, event.noteOn.noteId }] = release;
-                this->hasPlayedNotes = true;
-            } else if (event.type == Event::kNoteOffEvent) this->activeNotes.erase({ event.noteOff.channel, event.noteOff.noteId });
-        }
+        this->activeNotes = std::move(nextNotes); this->hasPlayedNotes = hasPlayedNotes;
         this->editor->update(this->outputParameters);
         this->checkLatency();
         for (uint32_t idx = 0; idx < frames; idx++) for (int32 channel = 0; channel < 2; channel++) {
@@ -292,6 +306,30 @@ public:
     }
 
 private:
+    void orderEvents(std::vector<Event>& inputEvents) const {
+        std::stable_sort(inputEvents.begin(), inputEvents.end(), [](const Event& first, const Event& second) { return first.sampleOffset < second.sampleOffset; });
+        std::set<std::pair<int16, int32>> held;
+        for (const auto& entry : this->activeNotes) held.insert(entry.first);
+        auto first = inputEvents.begin();
+        while (first != inputEvents.end()) {
+            auto last = first;
+            while (last != inputEvents.end() && last->sampleOffset == first->sampleOffset) ++last;
+            std::set<std::pair<int16, int32>> attacks;
+            std::set<int32> attackIds;
+            for (auto current = first; current != last; ++current) if (current->type == Event::kNoteOnEvent) { attacks.insert({ current->noteOn.channel, current->noteOn.noteId }); attackIds.insert(current->noteOn.noteId); }
+            const auto rank = [&](const Event& event) {
+                if (event.type == Event::kNoteOnEvent) return 2;
+                if (event.type == Event::kNoteOffEvent) { const auto key = std::make_pair(event.noteOff.channel, event.noteOff.noteId); return held.count(key) || !attacks.count(key) ? 1 : 4; }
+                return attackIds.count(event.noteExpressionValue.noteId) ? 3 : 0;
+            };
+            std::stable_sort(first, last, [&](const Event& left, const Event& right) { return rank(left) < rank(right); });
+            for (auto current = first; current != last; ++current) {
+                if (current->type == Event::kNoteOnEvent) held.insert({ current->noteOn.channel, current->noteOn.noteId });
+                else if (current->type == Event::kNoteOffEvent) held.erase({ current->noteOff.channel, current->noteOff.noteId });
+            }
+            first = last;
+        }
+    }
     void stopNotes() {
         if (!this->hasPlayedNotes && this->resetNotes.empty()) return;
         for (const auto& entry : this->activeNotes) this->resetNotes.push_back(entry.second);
@@ -332,6 +370,7 @@ private:
     ParameterChanges outputParameters;
     ProcessContext context {};
     std::map<std::pair<int16, int32>, Event> activeNotes;
+    bool keyBasedReleases = false;
     std::vector<Event> resetNotes;
     bool hasPlayedNotes = false;
     double sampleRate;

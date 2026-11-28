@@ -12,8 +12,90 @@ const nativeTest = process.platform === "win32" ? test : test.skip;
 const instrumentId = "52414348414E4154455354494E535452";
 const effectId = "52414348414E41544553544546464543";
 const midiInstrumentId = "ABCDEF019182FAEB596D636B73796E6A";
+const noteIdInstrumentId = "52414348414E41544553544E4F544549";
 const discreteInstrumentId = "56535456697461766974616C00000000";
 const block = (samples: Float32Array) => ({ samples, samplePosition: 0, quarterPosition: 0, tempo: 120, playing: true });
+
+nativeTest("native repeated notes release the previous attack before the next same-key attack at the exact sample", async () => {
+  for (const classId of [midiInstrumentId, instrumentId]) for (const reuseId of [false, true]) {
+    const session = new Vst3Session(host, plugin, classId, 48000), reference = new Vst3Session(host, plugin, classId, 48000);
+    try {
+      await Promise.all([session.ready, reference.ready]);
+      const note = (on: boolean, offset: number, noteId: number) => ({ on, offset, channel: 0, pitch: 69, noteId, velocity: on ? 1 : 0 });
+      const initial = await reference.render({ ...block(new Float32Array(128)), notes: [note(true, 0, 1)] });
+      const continued = await reference.render(block(new Float32Array(128)));
+      const nextId = reuseId ? 1 : 2, lastId = reuseId ? 1 : 3;
+      const actual = await session.render({ ...block(new Float32Array(512)), notes: [note(true, 0, 1), note(false, 64, 1), note(true, 64, nextId), note(false, 128, nextId), note(true, 128, lastId)] });
+      expect(actual.subarray(0, 128)).toEqual(initial);
+      expect(actual.subarray(128, 256)).toEqual(initial);
+      expect(actual.subarray(256, 384)).toEqual(initial);
+      expect(actual.subarray(384)).toEqual(continued);
+      expect(await session.render({ ...block(new Float32Array(128)), notes: [note(false, 0, lastId)] })).toEqual(new Float32Array(128));
+    } finally { session.dispose(); reference.dispose(); }
+  }
+});
+
+nativeTest("native same-sample new-note expressions and zero-length releases keep their own attack ownership", async () => {
+  const session = new Vst3Session(host, plugin, instrumentId, 48000), reference = new Vst3Session(host, plugin, instrumentId, 48000);
+  try {
+    await Promise.all([session.ready, reference.ready]);
+    const initial = [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 1, velocity: 1 }];
+    await session.render({ ...block(new Float32Array(128)), notes: initial });
+    const expected = await reference.render({ ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 2, velocity: 0.5 }] });
+    const actual = await session.render({ ...block(new Float32Array(256)), notes: [{ on: false, offset: 0, channel: 0, pitch: 69, noteId: 1, velocity: 0 }, { on: true, offset: 0, channel: 0, pitch: 69, noteId: 2, velocity: 1 }, { on: true, offset: 32, channel: 0, pitch: 72, noteId: 3, velocity: 1 }, { on: false, offset: 32, channel: 0, pitch: 72, noteId: 3, velocity: 0 }], controls: [{ kind: "volume", offset: 0, channel: 0, target: 1, value: 0 }, { kind: "volume", offset: 0, channel: 0, target: 2, value: 0.125 }, { kind: "volume", offset: 32, channel: 0, target: 3, value: 0.25 }] });
+    expect(actual).toEqual(expected);
+    expect(actual.subarray(64).some(value => value !== 0)).toBe(true);
+  } finally { session.dispose(); reference.dispose(); }
+});
+
+nativeTest("verified key-based instruments release overlapping equal keys only after their last held owner", async () => {
+  for (const classId of [midiInstrumentId, discreteInstrumentId]) for (const latestFirst of [false, true]) {
+    const session = new Vst3Session(host, plugin, classId, 48000), reference = new Vst3Session(host, plugin, classId, 48000);
+    try {
+      await Promise.all([session.ready, reference.ready]);
+      const note = (on: boolean, offset: number, noteId: number) => ({ on, offset, channel: 0, pitch: 69, noteId, velocity: on ? 1 : 0 });
+      const early = latestFirst ? 2 : 1, last = latestFirst ? 1 : 2;
+      const expected = await reference.render({ ...block(new Float32Array(512)), notes: [note(true, 0, 1), note(true, 32, 2), note(false, 192, 1), note(false, 192, 2)] });
+      const actual = await session.render({ ...block(new Float32Array(512)), notes: [note(true, 0, 1), note(true, 32, 2), note(false, 64, early), note(false, 96, early), note(false, 192, last)] });
+      expect(actual).toEqual(expected);
+      expect(actual.subarray(128, 384).some(value => value !== 0)).toBe(true);
+      expect(actual.subarray(384).every(value => value === 0)).toBe(true);
+      expect(await session.render(block(new Float32Array(128)))).toEqual(new Float32Array(128));
+    } finally { session.dispose(); reference.dispose(); }
+  }
+});
+
+nativeTest("verified key-based overlap trains retain bounded PCM and finish without delayed note releases", async () => {
+  const session = new Vst3Session(host, plugin, midiInstrumentId, 48000), reference = new Vst3Session(host, plugin, midiInstrumentId, 48000);
+  try {
+    await Promise.all([session.ready, reference.ready]);
+    const expected = await reference.render({ ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 1, velocity: 1 }] });
+    for (let idx = 0; idx < 96; idx++) {
+      const notes = [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: idx + 1, velocity: 1 }];
+      if (idx > 0) notes.push({ on: false, offset: 64, channel: 0, pitch: 69, noteId: idx, velocity: 0 });
+      expect(await session.render({ ...block(new Float32Array(256)), samplePosition: idx * 128, notes })).toEqual(expected);
+    }
+    const release = await session.render({ ...block(new Float32Array(256)), notes: [{ on: false, offset: 64, channel: 0, pitch: 69, noteId: 96, velocity: 0 }] });
+    expect(release.subarray(0, 128).some(value => value !== 0)).toBe(true);
+    expect(release.subarray(128).every(value => value === 0)).toBe(true);
+    expect(await session.render(block(new Float32Array(256)))).toEqual(new Float32Array(256));
+  } finally { session.dispose(); reference.dispose(); }
+});
+
+nativeTest("unknown and Note Expression instruments retain independent same-key Note Off timing", async () => {
+  for (const classId of [instrumentId, noteIdInstrumentId]) {
+    const session = new Vst3Session(host, plugin, classId, 48000), first = new Vst3Session(host, plugin, classId, 48000), second = new Vst3Session(host, plugin, classId, 48000);
+    try {
+      await Promise.all([session.ready, first.ready, second.ready]);
+      const firstNotes = [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 1, velocity: 1 }, { on: false, offset: 64, channel: 0, pitch: 69, noteId: 1, velocity: 0 }];
+      const secondNotes = [{ on: true, offset: 32, channel: 0, pitch: 69, noteId: 2, velocity: 0.5 }, { on: false, offset: 192, channel: 0, pitch: 69, noteId: 2, velocity: 0 }];
+      const firstPcm = await first.render({ ...block(new Float32Array(512)), notes: firstNotes }), secondPcm = await second.render({ ...block(new Float32Array(512)), notes: secondNotes });
+      const actual = await session.render({ ...block(new Float32Array(512)), notes: firstNotes.concat(secondNotes) });
+      for (let idx = 0; idx < actual.length; idx++) expect(actual[idx]).toBeCloseTo(firstPcm[idx] + secondPcm[idx], 6);
+      if (classId === noteIdInstrumentId) expect(await session.pitchCapabilities()).toEqual({ noteTuning: false, channelPitch: false });
+    } finally { session.dispose(); first.dispose(); second.dispose(); }
+  }
+});
 
 nativeTest("native VST3 maps MIDI and applies expressions to independent notes at their offsets", async () => {
   const session = new Vst3Session(host, plugin, instrumentId, 48000), first = new Vst3Session(host, plugin, instrumentId, 48000), second = new Vst3Session(host, plugin, instrumentId, 48000);
@@ -71,7 +153,7 @@ nativeTest("native VST3 renders semitone bends through a verified nonlinear MIDI
 
 nativeTest("native VST3 host discovers instrument and effect classes without starting audio", async () => {
   const classes = await probeVst3Plugin(host, plugin);
-  expect(classes.map(entry => entry.id)).toEqual([instrumentId, effectId, midiInstrumentId, discreteInstrumentId]);
+    expect(classes.map(entry => entry.id)).toEqual([instrumentId, effectId, midiInstrumentId, discreteInstrumentId, noteIdInstrumentId]);
   expect(classes[0].category).toContain("Instrument");
 });
 

@@ -28,6 +28,7 @@ const FUID midiInstrumentId(0xABCDEF01, 0x9182FAEB, 0x596D636B, 0x73796E6A);
 const FUID midiControllerId(0x52414348, 0x414E4154, 0x4553544D, 0x49444943);
 const FUID discreteInstrumentId(0x56535456, 0x69746176, 0x6974616C, 0x00000000);
 const FUID discreteControllerId(0x52414348, 0x414E4154, 0x45535444, 0x49534352);
+const FUID noteIdInstrumentId(0x52414348, 0x414E4154, 0x4553544E, 0x4F544549);
 
 #if defined(_WIN32)
 class FixtureView final : public CPluginView {
@@ -127,11 +128,12 @@ private:
 
 class Fixture final : public AudioEffect {
 public:
-    explicit Fixture(bool instrument, bool midiOnly = false, bool discretePitch = false) : instrument(instrument) { this->setControllerClass(discretePitch ? discreteControllerId : midiOnly ? midiControllerId : controllerId); }
+    explicit Fixture(bool instrument, bool midiOnly = false, bool discretePitch = false, bool keyBasedRelease = false) : instrument(instrument), keyBasedRelease(keyBasedRelease) { this->setControllerClass(discretePitch ? discreteControllerId : midiOnly ? midiControllerId : controllerId); }
     static FUnknown* createInstrument(void*) { return static_cast<IAudioProcessor*>(new Fixture(true)); }
     static FUnknown* createEffect(void*) { return static_cast<IAudioProcessor*>(new Fixture(false)); }
-    static FUnknown* createMidi(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true)); }
-    static FUnknown* createDiscrete(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true, true)); }
+    static FUnknown* createMidi(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true, false, true)); }
+    static FUnknown* createDiscrete(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true, true, true)); }
+    static FUnknown* createNoteIds(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true)); }
     tresult PLUGIN_API initialize(FUnknown* context) override {
         const auto result = AudioEffect::initialize(context);
         if (result != kResultOk) return result;
@@ -158,8 +160,13 @@ public:
                 Event event {}; data.inputEvents->getEvent(nextEvent, event);
                 if (event.sampleOffset > frame) break;
                 nextEvent++;
-                if (event.type == Event::kNoteOnEvent) this->voices[event.noteOn.noteId] = { event.noteOn.pitch, 0, event.noteOn.velocity, 1, event.noteOn.tuning / 100.0, 0 };
-                if (event.type == Event::kNoteOffEvent) this->voices.erase(event.noteOff.noteId);
+                if (event.type == Event::kNoteOnEvent) this->voices[event.noteOn.noteId] = { event.noteOn.channel, event.noteOn.pitch, 0, event.noteOn.velocity, 1, event.noteOn.tuning / 100.0, 0 };
+                if (event.type == Event::kNoteOffEvent) {
+                    if (this->keyBasedRelease) for (auto voice = this->voices.begin(); voice != this->voices.end();) {
+                        if (voice->second.channel == event.noteOff.channel && voice->second.pitch == event.noteOff.pitch) voice = this->voices.erase(voice); else ++voice;
+                    }
+                    else this->voices.erase(event.noteOff.noteId);
+                }
                 if (event.type == Event::kNoteExpressionValueEvent) {
                     const auto voice = this->voices.find(event.noteExpressionValue.noteId);
                     if (voice == this->voices.end()) continue;
@@ -201,11 +208,12 @@ private:
     uint32 latency = 0;
     std::deque<float> delayLine;
     bool instrument;
+    bool keyBasedRelease;
     float gain = 0.25f;
     double bend = 0;
     double bendRange = 2;
     bool deferredStateClear = false;
-    struct Voice { int16 pitch; double phase; float velocity; double gain; double tuning; double expression; };
+    struct Voice { int16 channel; int16 pitch; double phase; float velocity; double gain; double tuning; double expression; };
     std::map<int32, Voice> voices;
 };
 }
@@ -215,6 +223,7 @@ DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::instrumentId), Steinberg::PCla
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::effectId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test Effect", 0, "Fx", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createEffect)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::midiInstrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test MIDI Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createMidi)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::discreteInstrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test Discrete Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createDiscrete)
+DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::noteIdInstrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test Note ID Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createNoteIds)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::controllerId), Steinberg::PClassInfo::kManyInstances, kVstComponentControllerClass, "Rachana Test Controller", 0, "", "1.0.0", kVstVersionString, RachanaAudioTest::FixtureController::create)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::midiControllerId), Steinberg::PClassInfo::kManyInstances, kVstComponentControllerClass, "Rachana Test MIDI Controller", 0, "", "1.0.0", kVstVersionString, RachanaAudioTest::FixtureController::createMidi)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::discreteControllerId), Steinberg::PClassInfo::kManyInstances, kVstComponentControllerClass, "Rachana Test Discrete Controller", 0, "", "1.0.0", kVstVersionString, RachanaAudioTest::FixtureController::createDiscrete)
