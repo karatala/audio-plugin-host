@@ -141,7 +141,7 @@ public:
     }
     tresult PLUGIN_API canProcessSampleSize(int32 size) override { return size == kSample32 ? kResultTrue : kResultFalse; }
     tresult PLUGIN_API setProcessing(TBool) override { return kResultOk; }
-    tresult PLUGIN_API setActive(TBool state) override { if (!state) { this->voices.clear(); this->delayLine.assign(static_cast<size_t>(this->latency) * 2, 0); this->bend = 0; this->deferredStateClear = false; } return AudioEffect::setActive(state); }
+    tresult PLUGIN_API setActive(TBool state) override { if (!state) { if (this->deferredStateClear) this->voices.clear(); this->delayLine.assign(static_cast<size_t>(this->latency) * 2, 0); this->bend = 0; this->deferredStateClear = false; } return AudioEffect::setActive(state); }
     uint32 PLUGIN_API getLatencySamples() override { return this->latency; }
     tresult PLUGIN_API getState(IBStream* state) override { if (state->write(&this->gain, sizeof(this->gain), nullptr) != kResultOk) return kResultFalse; return state->write(&this->latency, sizeof(this->latency), nullptr); }
     tresult PLUGIN_API setState(IBStream* state) override {

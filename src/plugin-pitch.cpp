@@ -6,7 +6,6 @@
 #include <cmath>
 #include <locale>
 #include <sstream>
-#include <stdexcept>
 
 namespace RachanaAudio {
 
@@ -104,14 +103,19 @@ bool PluginPitch::supportsChannelPitch() const {
 
 bool PluginPitch::supportsOrdinaryMidiMode() const { return !this->requiresMpeOff || this->controller->getParamNormalized(52567) == 0; }
 
-void PluginPitch::addChannelPitch(ParameterChanges& changes, int16 channel, int32 offset, uint32 requestedCents, double value) {
+bool PluginPitch::tryAddChannelPitch(ParameterChanges& changes, int16 channel, int32 offset, uint32 requestedCents, double value) {
     const auto mapping = U::cast<IMidiMapping>(this->controller);
     ParamID wheel = 0;
     const double semitones = (value - 0.5) * 240;
-    if (!this->rangeSupported || channel != 0 || !this->supportsOrdinaryMidiMode() || !mapping || mapping->getMidiControllerAssignment(0, channel, 129, wheel) != kResultOk || std::abs(semitones) > this->maximumRange) throw std::runtime_error("This VST3 plugin cannot play this pitch bend accurately. Select a plugin with supported pitch-bend range control or Note Expression tuning, or use a sample instrument.");
+    const bool mapped = mapping && mapping->getMidiControllerAssignment(0, channel, 129, wheel) == kResultOk;
+    const auto ignorePitch = [&]() {
+        if (channel == 0 && mapped) { int32 queueIndex = 0, pointIndex = 0; changes.addParameterData(wheel, queueIndex)->addPoint(offset, 0.5, pointIndex); }
+        return false;
+    };
+    if (!this->rangeSupported || channel != 0 || !this->supportsOrdinaryMidiMode() || !mapped || std::abs(semitones) > this->maximumRange) return ignorePitch();
     const int range = std::max(1, static_cast<int>(std::ceil(std::max(std::abs(semitones), std::min(static_cast<double>(requestedCents) / 100, static_cast<double>(this->maximumRange))))));
     const auto& values = this->rangeValues[range];
-    if (values.empty()) throw std::runtime_error("The VST3 plugin rejected the required pitch-bend range. Select another instrument or use a sample instrument.");
+    if (values.empty()) return ignorePitch();
     for (size_t idx = 0; idx < this->rangeParameters.size(); idx++) {
         const auto& parameter = this->rangeParameters[idx]; const double normalized = values[idx];
         int32 queueIndex = 0, pointIndex = 0;
@@ -120,6 +124,7 @@ void PluginPitch::addChannelPitch(ParameterChanges& changes, int16 channel, int3
     }
     int32 queueIndex = 0, pointIndex = 0;
     changes.addParameterData(wheel, queueIndex)->addPoint(offset, 0.5 + semitones / (2 * range), pointIndex);
+    return true;
 }
 
 }

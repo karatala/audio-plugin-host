@@ -13,7 +13,7 @@ public:
     void refresh();
     bool supportsNoteTuning() const;
     bool supportsChannelPitch() const;
-    void addChannelPitch(Steinberg::Vst::ParameterChanges& changes, Steinberg::int16 channel, Steinberg::int32 offset, Steinberg::uint32 requestedCents, double value);
+    bool tryAddChannelPitch(Steinberg::Vst::ParameterChanges& changes, Steinberg::int16 channel, Steinberg::int32 offset, Steinberg::uint32 requestedCents, double value);
 
 private:
     struct RangeParameter { Steinberg::Vst::ParamID id; std::string title; Steinberg::int32 steps = 0; };

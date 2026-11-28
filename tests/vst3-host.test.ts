@@ -26,12 +26,25 @@ nativeTest("native VST3 maps MIDI and applies expressions to independent notes a
   } finally { session.dispose(); first.dispose(); second.dispose(); }
 });
 
-nativeTest("native VST3 reports unsupported expression instead of processing it silently", async () => {
-  const session = new Vst3Session(host, plugin, instrumentId, 48000);
-  try {
-    await session.ready;
-    await expect(session.render({ ...block(new Float32Array(128)), controls: [{ kind: "volume", offset: 0, channel: 1, target: 7, value: 0 }] })).rejects.toThrow("Note Expression volume support");
-  } finally { session.dispose(); }
+nativeTest("native VST3 ignores unsupported controls while retaining attacks, releases and the same process", async () => {
+  for (const classId of [instrumentId, midiInstrumentId]) {
+    const session = new Vst3Session(host, plugin, classId, 48000), reference = new Vst3Session(host, plugin, classId, 48000);
+    try {
+      await Promise.all([session.ready, reference.ready]);
+      const unsupportedChannel = classId === midiInstrumentId ? 0 : 1;
+      const attack = { ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 7, velocity: 1 }] };
+      const sounding = await session.render({ ...attack, controls: [{ kind: "volume", offset: 32, channel: unsupportedChannel, target: 7, value: 0 }, { kind: "tuning", offset: 48, channel: unsupportedChannel, target: 7, value: 0.5 + 8 / 240 }, { kind: "midi", offset: 64, channel: 1, target: 129, value: 0.875 }, { kind: "pitch", offset: 80, channel: 0, target: 12000, value: 0.5 + 40 / 240 }] });
+      expect(sounding).toEqual(await reference.render(attack));
+      expect(sounding.subarray(192).some(value => value !== 0)).toBe(true);
+      const release = { ...block(new Float32Array(256)), samplePosition: 128, notes: [{ on: false, offset: 64, channel: 0, pitch: 69, noteId: 7, velocity: 0 }] };
+      const released = await session.render(release);
+      expect(released).toEqual(await reference.render(release));
+      expect(released.subarray(0, 128).some(value => value !== 0)).toBe(true);
+      expect(released.subarray(128).every(value => value === 0)).toBe(true);
+      expect(await session.render({ ...attack, samplePosition: 256 })).toEqual(await reference.render({ ...attack, samplePosition: 256 }));
+      expect(await session.pitchCapabilities()).toEqual(await reference.pitchCapabilities());
+    } finally { session.dispose(); reference.dispose(); }
+  }
 });
 
 nativeTest("native VST3 renders semitone bends through a verified nonlinear MIDI range without Note Expression", async () => {
@@ -49,7 +62,10 @@ nativeTest("native VST3 renders semitone bends through a verified nonlinear MIDI
     expect(await session.pitchCapabilities()).toEqual({ noteTuning: false, channelPitch: true });
     await session.render({ ...block(new Float32Array(128)), controls: [{ kind: "pitch", offset: 0, channel: 0, target: 12000, value: 0.5 + 2 / 240 }] });
     expect((await session.parameters()).find(parameter => parameter.id === 676106116)!.value).toBe(1);
-    await expect(session.render({ ...block(new Float32Array(128)), controls: [{ kind: "pitch", offset: 0, channel: 0, target: 12000, value: 0.5 + 25 / 240 }] })).rejects.toThrow("pitch bend accurately");
+    await reference.reset();
+    const nextAttack = { ...block(new Float32Array(128)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 8, velocity: 1 }] };
+    expect(await session.render({ ...nextAttack, controls: [{ kind: "pitch", offset: 0, channel: 0, target: 12000, value: 0.5 + 25 / 240 }] })).toEqual(await reference.render(nextAttack));
+    expect((await session.parameters()).find(parameter => parameter.id === 676106116)!.value).toBe(1);
   } finally { session.dispose(); reference.dispose(); }
 });
 
@@ -59,7 +75,7 @@ nativeTest("native VST3 host discovers instrument and effect classes without sta
   expect(classes[0].category).toContain("Instrument");
 });
 
-nativeTest("native VST3 verifies discrete pitch labels without a string parser and rejects MPE or member-channel guesses", async () => {
+nativeTest("native VST3 verifies discrete pitch labels without a string parser and ignores MPE or member-channel guesses", async () => {
   const session = new Vst3Session(host, plugin, discreteInstrumentId, 48000), reference = new Vst3Session(host, plugin, instrumentId, 48000), member = new Vst3Session(host, plugin, discreteInstrumentId, 48000);
   try {
     await Promise.all([session.ready, reference.ready, member.ready]);
@@ -70,8 +86,13 @@ nativeTest("native VST3 verifies discrete pitch labels without a string parser a
     expect((await session.parameters()).find(parameter => parameter.id === 51602)!.value).toBeCloseTo(16 / 48, 12);
     await session.setParameter(52567, 1);
     expect(await session.pitchCapabilities()).toEqual({ noteTuning: false, channelPitch: false });
-    await expect(session.render({ ...block(new Float32Array(128)), controls: [{ kind: "pitch", offset: 0, channel: 0, target: 1600, value: 0.5 }] })).rejects.toThrow("pitch bend accurately");
-    await expect(member.render({ ...block(new Float32Array(128)), controls: [{ kind: "pitch", offset: 0, channel: 1, target: 1600, value: 0.5 }] })).rejects.toThrow("pitch bend accurately");
+    await session.render({ ...block(new Float32Array(128)), controls: [{ kind: "pitch", offset: 0, channel: 0, target: 1600, value: 0.5 }] });
+    expect((await session.parameters()).find(parameter => parameter.id === 52567)!.value).toBe(1);
+    expect((await session.parameters()).find(parameter => parameter.id === 51602)!.value).toBeCloseTo(16 / 48, 12);
+    const unbent = { ...block(new Float32Array(128)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 9, velocity: 1 }] };
+    await reference.reset();
+    expect(await member.render({ ...unbent, controls: [{ kind: "pitch", offset: 0, channel: 1, target: 1600, value: 0.5 + 5 / 240 }] })).toEqual(await reference.render(unbent));
+    expect(await member.pitchCapabilities()).toEqual({ noteTuning: false, channelPitch: true });
   } finally { session.dispose(); reference.dispose(); member.dispose(); }
 });
 
@@ -255,4 +276,21 @@ nativeTest("native plugin window pumps idle events, forwards edits, resizes and 
     expect(new DataView(saved.component.buffer).getFloat32(0, true)).toBe(0.75);
     expect(await session.render(block(new Float32Array(64).fill(1)))).toEqual(new Float32Array(64).fill(0.75));
   } finally { session.dispose(); }
+});
+
+nativeTest("native reset sends retained note releases before a new same-key attack without hidden frames", async () => {
+  const session = new Vst3Session(host, plugin, instrumentId, 48000), reference = new Vst3Session(host, plugin, instrumentId, 48000);
+  try {
+    await Promise.all([session.ready, reference.ready]);
+    await session.render({ ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 1, velocity: 1 }] });
+    const saved = await session.save();
+    await session.reset();
+    await session.reset();
+    expect(await session.save()).toEqual(saved);
+    const attack = { ...block(new Float32Array(256)), notes: [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 2, velocity: 0.5 }] };
+    expect(await session.render(attack)).toEqual(await reference.render(attack));
+    expect(await session.render(block(new Float32Array(256)))).toEqual(await reference.render(block(new Float32Array(256))));
+    await session.reset();
+    expect(await session.render(block(new Float32Array(256)))).toEqual(new Float32Array(256));
+  } finally { session.dispose(); reference.dispose(); }
 });

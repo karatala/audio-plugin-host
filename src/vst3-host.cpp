@@ -17,6 +17,7 @@
 #include <iostream>
 #include <iomanip>
 #include <locale>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -147,14 +148,14 @@ public:
             uint32_t fields[4]; double value = 0;
             readBytes(fields, sizeof(fields)); readBytes(&value, sizeof(value));
             if (fields[0] > 3 || fields[1] >= frames || fields[2] > 15 || fields[3] > (fields[0] == 0 ? 129u : fields[0] == 3 ? 12000u : 0x7fffffffu) || !std::isfinite(value) || value < 0 || value > 1) throw std::runtime_error("Cannot read plugin expression. Use a value from 0 to 1, for example 0.5, and try again.");
-            if (fields[0] == 3) { this->pitch->addChannelPitch(this->parameters, static_cast<int16>(fields[2]), static_cast<int32>(fields[1]), fields[3], value); continue; }
+            if (fields[0] == 3) { this->pitch->tryAddChannelPitch(this->parameters, static_cast<int16>(fields[2]), static_cast<int32>(fields[1]), fields[3], value); continue; }
             if (fields[0] == 0) {
                 const auto mapping = U::cast<IMidiMapping>(this->controller);
                 ParamID parameter = 0;
                 if (mapping && mapping->getMidiControllerAssignment(0, static_cast<int16>(fields[2]), static_cast<CtrlNumber>(fields[3]), parameter) == kResultOk) {
                     int32 queueIndex = 0, pointIndex = 0;
                     this->parameters.addParameterData(parameter, queueIndex)->addPoint(fields[1], value, pointIndex);
-                } else if (fields[3] == 129 && value != 0.5) throw std::runtime_error("This VST3 plugin cannot play pitch bends. Select a plugin with MIDI pitch-bend support or use a sample instrument.");
+                }
                 continue;
             }
             const auto expression = U::cast<INoteExpressionController>(this->controller);
@@ -164,7 +165,7 @@ public:
                 NoteExpressionTypeInfo info {};
                 if (expression->getNoteExpressionInfo(0, static_cast<int16>(fields[2]), typeIdx, info) == kResultOk && info.typeId == type && !(info.flags & NoteExpressionTypeInfo::kIsOneShot) && info.valueDesc.stepCount == 0 && value >= info.valueDesc.minimum && value <= info.valueDesc.maximum) { supported = true; break; }
             }
-            if (!supported) throw std::runtime_error(type == kVolumeTypeID ? "This VST3 plugin cannot play per-note fades. Select a plugin with Note Expression volume support or use a sample instrument." : "This VST3 plugin cannot change the pitch of individual notes. Select a plugin with Note Expression tuning support or use a sample instrument.");
+            if (!supported) continue;
             Event event {};
             event.sampleOffset = static_cast<int32>(fields[1]); event.type = Event::kNoteExpressionValueEvent;
             event.noteExpressionValue = { type, static_cast<int32>(fields[3]), value };
@@ -176,6 +177,7 @@ public:
             const int secondRank = second.type == Event::kNoteOnEvent ? 0 : second.type == Event::kNoteOffEvent ? 2 : 1;
             return firstRank < secondRank;
         });
+        for (auto& event : this->resetNotes) if (this->events.addEvent(event) != kResultOk) throw std::runtime_error("Too many plugin notes in one audio block. Reduce the notes in this passage and try again.");
         for (auto& event : inputEvents) if (this->events.addEvent(event) != kResultOk) throw std::runtime_error("Too many plugin notes in one audio block. Reduce the notes in this passage and try again.");
         this->data.numSamples = static_cast<int32>(frames);
         this->context.sampleRate = this->sampleRate;
@@ -184,6 +186,14 @@ public:
         this->context.tempo = tempo;
         this->context.state = ProcessContext::kProjectTimeMusicValid | ProcessContext::kTempoValid | (playing ? ProcessContext::kPlaying : 0);
         if (this->processor->process(this->data) != kResultOk) throw std::runtime_error("The plugin could not process this audio block. Reopen it or select another plugin.");
+        this->resetNotes.clear();
+        for (const auto& event : inputEvents) {
+            if (event.type == Event::kNoteOnEvent) {
+                Event release {}; release.type = Event::kNoteOffEvent; release.noteOff = { event.noteOn.channel, event.noteOn.pitch, 0, event.noteOn.noteId, event.noteOn.tuning };
+                this->activeNotes[{ event.noteOn.channel, event.noteOn.noteId }] = release;
+                this->hasPlayedNotes = true;
+            } else if (event.type == Event::kNoteOffEvent) this->activeNotes.erase({ event.noteOff.channel, event.noteOff.noteId });
+        }
         this->editor->update(this->outputParameters);
         this->checkLatency();
         for (uint32_t idx = 0; idx < frames; idx++) for (int32 channel = 0; channel < 2; channel++) {
@@ -209,6 +219,7 @@ public:
 
     void reset() {
         this->flushEditorChanges();
+        this->stopNotes();
         if (this->processor->setProcessing(false) != kResultOk || this->component->setActive(false) != kResultOk) throw std::runtime_error("Cannot reset this plugin's sound. Stop playback and reopen the plugin.");
         this->active = false;
         this->events.clear(); this->parameters.clearQueue(); this->outputParameters.clearQueue();
@@ -281,6 +292,23 @@ public:
     }
 
 private:
+    void stopNotes() {
+        if (!this->hasPlayedNotes && this->resetNotes.empty()) return;
+        for (const auto& entry : this->activeNotes) this->resetNotes.push_back(entry.second);
+        this->activeNotes.clear(); this->hasPlayedNotes = false;
+        this->events.clear(); this->parameters.clearQueue(); this->outputParameters.clearQueue();
+        for (auto& event : this->resetNotes) if (this->events.addEvent(event) != kResultOk) throw std::runtime_error("Cannot stop the plugin's held notes. Reopen the instrument and try again.");
+        const auto mapping = U::cast<IMidiMapping>(this->controller);
+        if (mapping) for (int16 channel = 0; channel < 16; channel++) for (const auto controller : { 64, 123, 120 }) {
+            ParamID parameter = 0;
+            if (mapping->getMidiControllerAssignment(0, channel, static_cast<CtrlNumber>(controller), parameter) != kResultOk) continue;
+            int32 queueIndex = 0, pointIndex = 0;
+            this->parameters.addParameterData(parameter, queueIndex)->addPoint(0, 0, pointIndex);
+        }
+        ProcessData flush {}; flush.processMode = kRealtime; flush.symbolicSampleSize = kSample32; flush.inputEvents = &this->events; flush.inputParameterChanges = &this->parameters; flush.outputParameterChanges = &this->outputParameters;
+        if (this->processor->process(flush) != kResultOk) throw std::runtime_error("Cannot stop the plugin's held notes. Reopen the instrument and try again.");
+        this->editor->update(this->outputParameters);
+    }
     void flushEditorChanges() {
         if (!this->editor->hasPendingChanges()) return;
         this->parameters.clearQueue(); this->outputParameters.clearQueue(); this->editor->feed(this->parameters);
@@ -303,6 +331,9 @@ private:
     ParameterChanges parameters;
     ParameterChanges outputParameters;
     ProcessContext context {};
+    std::map<std::pair<int16, int32>, Event> activeNotes;
+    std::vector<Event> resetNotes;
+    bool hasPlayedNotes = false;
     double sampleRate;
     bool active = false;
 };
