@@ -32,7 +32,7 @@ export function validateVst3AudioInputs(inputs: readonly Vst3AudioInput[], frame
   const used = new Set<number>();
   for (const input of inputs) {
     if (!input || !Number.isInteger(input.busIndex) || input.busIndex < 1 || input.busIndex >= vst3MaxAudioInputBuses || used.has(input.busIndex)) throw new Vst3AudioInputError("Cannot send this sidechain input. Select each available auxiliary input once; the main input is not a sidechain destination.");
-    if (!(input.samples instanceof Float32Array) || input.samples.length !== frames * 2 || input.samples.some(value => !Number.isFinite(value))) throw new Vst3AudioInputError("Cannot send this sidechain audio. Use finite stereo samples with the same frame count as the main audio block, for example 64 stereo frames.");
+    if (!(input.samples instanceof Float32Array) || input.samples.length !== frames * 2 || input.samples.some((value: number) => !Number.isFinite(value))) throw new Vst3AudioInputError("Cannot send this sidechain audio. Use finite stereo samples with the same frame count as the main audio block, for example 64 stereo frames.");
     if (buses && !buses.some(bus => bus.index === input.busIndex && bus.kind === "aux" && (bus.channels === 1 || bus.channels === 2))) throw new Vst3AudioInputError(`Cannot use sidechain input "${input.busIndex}". Select an available mono or stereo auxiliary input on this plugin, or remove that connection.`);
     used.add(input.busIndex);
   }

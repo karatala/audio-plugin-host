@@ -3,9 +3,83 @@ import { decodeVst3Render, decodeVst3Samples, encodeVst3Render, encodeVst3Sample
 import { Vst3RemoteSession } from "../client/vst3-remote-session";
 import { encodeVst3State, decodeVst3State, type Vst3State } from "../client/vst3-state";
 import { Vst3ProcessError } from "../client/vst3-errors";
+import { encodeVst3AudioInputBusesHeader, Vst3AudioInputError, type Vst3AudioInputBus } from "../client/vst3-buses";
 
 const block = (): Vst3AudioBlock => ({ samples: Float32Array.of(-0.5, 0.5, -0, 1, 0.25, -1, 0, 0), samplePosition: 12000, quarterPosition: 3.5, tempo: 93.5, playing: true, notes: [{ on: false, offset: 3, channel: 0, pitch: 69, noteId: 7, velocity: 0 }, { on: true, offset: 1, channel: 0, pitch: 69, noteId: 7, velocity: 0.5 }, { on: true, offset: 1, channel: 1, pitch: 72, noteId: 8, velocity: 0.25 }], parameters: [{ id: 17, offset: 2, value: 0.75 }] });
-const info = { endpoint: "/audio", sessionId: "1".repeat(64), latencySamples: 23, tailSamples: 0, pitchCapabilities: { noteTuning: true, channelPitch: false } };
+const info = { endpoint: "/audio", sessionId: "1".repeat(64), latencySamples: 23, tailSamples: 0, pitchCapabilities: { noteTuning: true, channelPitch: false }, audioInputBuses: [] };
+const inputBuses = (): Vst3AudioInputBus[] => [{ index: 0, name: "Main", channels: 2, kind: "main" }, { index: 3, name: "Внешний вход", channels: 1, kind: "aux" }, { index: 7, name: "Stereo detector", channels: 2, kind: "aux" }];
+
+test("auxiliary framing keeps each stereo buffer separate from main audio and note/control records", () => {
+  const source: Vst3AudioBlock = { ...block(), inputs: [{ busIndex: 7, samples: Float32Array.of(0, -0, 1, -1, 0.25, 0.5, -0.75, 0.125) }, { busIndex: 3, samples: Float32Array.of(0.125, -0.25, 0.5, 0.75, 1, -1, -0, 0) }], controls: [{ kind: "midi", offset: 3, channel: 0, target: 1, value: 0.5 }] };
+  const original = structuredClone(source), bytes = encodeVst3Render(source), padded = new Uint8Array(bytes.length + 5); padded.set(bytes, 2);
+  const decoded = decodeVst3Render(padded.subarray(2, bytes.length + 2));
+  expect(decoded).toEqual({ ...source, notes: [source.notes![1], source.notes![2], source.notes![0]] });
+  expect(Object.is(decoded.inputs![0].samples[1], -0)).toBe(true);
+  expect(source).toEqual(original);
+  decoded.inputs![0].samples[0] = 0.75; expect(source.inputs![0].samples[0]).toBe(0);
+});
+
+test("auxiliary framing rejects altered bus identities, counts and incomplete PCM", () => {
+  const source = { ...block(), inputs: [{ busIndex: 3, samples: block().samples }, { busIndex: 7, samples: block().samples }] };
+  const original = encodeVst3Render(source), firstInput = original.indexOf(10) + 1 + source.samples.byteLength, secondInput = firstInput + 4 + source.samples.byteLength;
+  for (const [position, value] of [[firstInput, 0], [secondInput, 3]]) {
+    const bytes = original.slice(); new DataView(bytes.buffer).setUint32(position, value, true);
+    expect(() => decodeVst3Render(bytes)).toThrow(Vst3AudioInputError);
+  }
+  const nonfinite = original.slice(); new DataView(nonfinite.buffer).setFloat32(firstInput + 4, Infinity, true);
+  expect(() => decodeVst3Render(nonfinite)).toThrow("invalid audio");
+  expect(() => decodeVst3Render(original.subarray(0, original.length - 1))).toThrow("complete block");
+  const overcount = new TextEncoder().encode("render 1 0 120 0 1 0 0 0 17\n"); expect(() => decodeVst3Render(overcount)).toThrow("complete block");
+  const maximum = { ...block(), samples: new Float32Array(8192), notes: [], parameters: [], inputs: Array.from({ length: 16 }, (_, idx) => ({ busIndex: idx + 1, samples: new Float32Array(8192).fill((idx + 1) / 16) })) };
+  const maximumBytes = encodeVst3Render(maximum); expect(maximumBytes.length).toBeLessThanOrEqual(vst3MaxRenderBytes);
+  expect(decodeVst3Render(maximumBytes).inputs).toEqual(maximum.inputs);
+});
+
+test("remote auxiliary reports are detached and refreshed after state load and reset", async () => {
+  const initial = inputBuses(), restored = [initial[0], { ...initial[1], index: 5, channels: 2 }], reset = [initial[0]];
+  const session = new Vst3RemoteSession({ ...info, audioInputBuses: initial }, (async (_input, options) => {
+    if (options?.method === "DELETE") return new Response(null, { status: 204 });
+    return new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "23", "X-VST3-Tail-Samples": "0", "X-VST3-Pitch-Capabilities": "1 0", "X-VST3-Audio-Input-Buses": encodeVst3AudioInputBusesHeader(options?.method === "PUT" ? restored : reset) } });
+  }) as typeof fetch);
+  try {
+    initial[1].name = "Changed source"; expect(session.audioInputBuses[1].name).toBe("Внешний вход");
+    const snapshot = session.audioInputBuses; snapshot[0].name = "Changed snapshot"; expect(session.audioInputBuses[0].name).toBe("Main");
+    await session.load({ component: new Uint8Array(), controller: new Uint8Array() }); expect(session.audioInputBuses).toEqual(restored);
+    await session.reset(); expect(session.audioInputBuses).toEqual(reset);
+  } finally { await session.close(); }
+});
+
+test("remote missing or invalid input reports reject the incompatible session", async () => {
+  expect(() => new Vst3RemoteSession({ ...info, audioInputBuses: undefined as never })).toThrow("audio inputs");
+  for (const method of ["PUT", "PATCH"]) for (const report of [null, "%ZZ", encodeURIComponent(JSON.stringify([{ ...inputBuses()[1], index: 0 }]))]) {
+    let closed = false;
+    const session = new Vst3RemoteSession(info, (async (_input, options) => {
+      if (options?.method === "DELETE") { closed = true; return new Response(null, { status: 204 }); }
+      const headers = new Headers({ "X-VST3-Latency-Samples": "23", "X-VST3-Tail-Samples": "0", "X-VST3-Pitch-Capabilities": "1 0" });
+      if (report !== null) headers.set("X-VST3-Audio-Input-Buses", report);
+      return new Response(null, { status: 204, headers });
+    }) as typeof fetch);
+    await expect(method === "PUT" ? session.load({ component: new Uint8Array(), controller: new Uint8Array() }) : session.reset()).rejects.toThrow("audio input report");
+    expect(closed).toBe(true);
+  }
+});
+
+test("invalid authored auxiliary inputs retain the remote session for a corrected block", async () => {
+  const methods: string[] = [], valid = { ...block(), inputs: [{ busIndex: 3, samples: block().samples }] };
+  let rejectInput = true;
+  const session = new Vst3RemoteSession({ ...info, audioInputBuses: inputBuses() }, (async (_input, options) => {
+    methods.push(options!.method!);
+    if (options?.method === "DELETE") return new Response(null, { status: 204 });
+    if (rejectInput) return Response.json({ invalidInputs: true, error: 'Cannot use sidechain input "3". Select an available auxiliary input.' }, { status: 422 });
+    const received = decodeVst3Render(options!.body as Uint8Array); expect(received.inputs).toEqual(valid.inputs);
+    return new Response(encodeVst3Samples(received.samples));
+  }) as typeof fetch);
+  try {
+    await expect(session.render({ ...valid, inputs: [{ busIndex: 5, samples: block().samples }] })).rejects.toThrow('input "5"'); expect(methods).toEqual([]);
+    await expect(session.render(valid)).rejects.toThrow(Vst3AudioInputError); expect(methods).toEqual(["POST"]);
+    rejectInput = false; expect(await session.render(valid)).toEqual(valid.samples); expect(methods).toEqual(["POST", "POST"]);
+  } finally { await session.close(); }
+});
 
 test("remote errors preserve only explicit process recovery classification", async () => {
   for (const retryable of [true, false, "true", undefined]) {
@@ -141,7 +215,7 @@ test("remote VST3 state preserves opaque bytes and rejects incomplete envelopes"
   const original = structuredClone(state);
   const request: typeof fetch = (async (_input: RequestInfo | URL, options?: RequestInit) => {
     if (options?.method === "DELETE") return new Response(null, { status: 204 });
-    if (options?.method === "PUT") { state = decodeVst3State(new Uint8Array(await new Response(options.body).arrayBuffer())); return new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "64", "X-VST3-Tail-Samples": "48000", "X-VST3-Pitch-Capabilities": "0 1" } }); }
+    if (options?.method === "PUT") { state = decodeVst3State(new Uint8Array(await new Response(options.body).arrayBuffer())); return new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "64", "X-VST3-Tail-Samples": "48000", "X-VST3-Audio-Input-Buses": "%5B%5D", "X-VST3-Pitch-Capabilities": "0 1" } }); }
     return new Response(encodeVst3State(state));
   }) as typeof fetch;
   const session = new Vst3RemoteSession(info, request);
@@ -166,7 +240,7 @@ test("remote reset uses the same capability and retains opaque state without loa
     expect(input).toBe(info.endpoint); expect(options?.headers).toMatchObject({ Authorization: `Bearer ${info.sessionId}` });
     methods.push(options!.method!);
     if (options?.method === "GET") return new Response(encodeVst3State(saved));
-    if (options?.method === "PATCH") { expect(options.body).toBeUndefined(); return new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "64", "X-VST3-Tail-Samples": "48000", "X-VST3-Pitch-Capabilities": "0 1" } }); }
+    if (options?.method === "PATCH") { expect(options.body).toBeUndefined(); return new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "64", "X-VST3-Tail-Samples": "48000", "X-VST3-Audio-Input-Buses": "%5B%5D", "X-VST3-Pitch-Capabilities": "0 1" } }); }
     if (options?.method === "DELETE") return new Response(null, { status: 204 });
     return new Response(encodeVst3Samples(block().samples));
   }) as typeof fetch);
@@ -192,7 +266,7 @@ test("remote reset shares the pending-operation guard and close cancels a late r
   await expect(session.save()).rejects.toThrow("still pending");
   await expect(session.reset()).rejects.toThrow("still pending");
   await session.close();
-  finish(new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "23", "X-VST3-Tail-Samples": "0", "X-VST3-Pitch-Capabilities": "1 0" } }));
+  finish(new Response(null, { status: 204, headers: { "X-VST3-Latency-Samples": "23", "X-VST3-Tail-Samples": "0", "X-VST3-Audio-Input-Buses": "%5B%5D", "X-VST3-Pitch-Capabilities": "1 0" } }));
   await expect(pending).rejects.toThrow("closed");
   expect(requests.map(options => options.method)).toEqual(["PATCH", "DELETE"]); expect(requests[0].signal!.aborted).toBe(true);
 });
@@ -237,7 +311,7 @@ test("remote pitch capabilities require valid initial info and valid refreshed r
 
 test("remote state capture refreshes pitch support changed in the native editor", async () => {
   const state = { component: Uint8Array.of(17), controller: Uint8Array.of(3) };
-  const session = new Vst3RemoteSession(info, (async (_input, options) => options?.method === "DELETE" ? new Response(null, { status: 204 }) : new Response(encodeVst3State(state), { headers: { "X-VST3-Pitch-Capabilities": "0 1" } })) as typeof fetch);
+  const session = new Vst3RemoteSession(info, (async (_input, options) => options?.method === "DELETE" ? new Response(null, { status: 204 }) : new Response(encodeVst3State(state), { headers: { "X-VST3-Audio-Input-Buses": "%5B%5D", "X-VST3-Pitch-Capabilities": "0 1" } })) as typeof fetch);
   try {
     expect(session.pitchCapabilities).toEqual(info.pitchCapabilities);
     expect(await session.save()).toEqual(state);
