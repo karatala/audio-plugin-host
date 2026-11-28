@@ -12,6 +12,7 @@
 - `client/` owns the TypeScript process client, module probe, portable audio framing, browser HTTP connection and plugin class types. It has no application dependencies. Only the process client and probe import Node modules.
 - `client/vst3-effect-chain.ts` owns portable serial processing over caller-opened effect connections. Each factory returns an independent, state-restored session; the chain owns returned sessions and closes them together on failure or cancellation. Preserve effect order, per-effect parameter offsets, opaque state order and caller-owned PCM/transport. Report summed latency without compensation, a clock, tail scheduling, track IDs or project schemas.
 - `tests/` owns the native instrument/effect fixture and focused process checks.
+- `cmake/SMTG_Global.cmake` initializes the SDK for non-Xcode macOS generators with Command Line Tools. Reuse upstream target creators without requiring the full Xcode application or changing SDK files. Xcode, Windows and Linux retain upstream global initialization.
 - `vendor/` owns pinned third-party source and license records.
 
 ## Local Contracts
@@ -43,6 +44,7 @@
 ## Verification
 
 - README.md lists the focused CMake and Bun commands. The current native fixture is Windows-only; other platforms need their own build and device checks.
+- macOS x64 compilation with Command Line Tools and an installed SonoBus 1.7.2 effect passed discovery, stereo PCM, reset, parameter metadata/editing and opaque-state restoration in the same and a new process. These offline checks do not verify native Mac windows, consumer playback, audio devices, load limits, ARM64 or Linux.
 - Pipe checks cover actual loading, stereo PCM, note/parameter offsets, state restore and failed requests. They do not measure device audio or latency.
 - Native expression cases compare mapped CC/pitch and independent note volume/tuning with separate reference renders. Unsupported expression checks retain exact attacks, continued PCM and Note Off timing against a reference with those controls omitted, then reuse the same process. Rebuild the host and fixture together before those checks.
 - Repeated-note checks compare exact PCM at shared sample boundaries for both note-ID and key-based fixture voices, with distinct and reused note IDs. The key-based fixture stacks Note On voices but releases by key, so the 96-attack overlap train must retain single-retrigger PCM and finish with silence. Cover latest-owner-first release, duplicate stale releases and an unknown class that supports note IDs without Note Expression. Keep the next block sounding, apply new expressions before their first sample, and preserve true zero-length releases without shifting any event or adding hidden audio frames.

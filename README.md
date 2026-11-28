@@ -14,7 +14,20 @@ cmake --build tmp/native --config Release --target audio-plugin-host audio-plugi
 bun test tests/vst3-host.test.ts
 ```
 
-The test fixture is Windows-only. macOS/Linux host sources are configured but need separate build checks. Editor checks briefly open a native fixture window; no consumer application or audio device is started. Keep all generated output in ignored tmp/.
+The test fixture is Windows-only. macOS x64 host compilation with Command Line Tools is verified; Linux and other macOS architectures need separate build checks. Editor checks briefly open a native fixture window; no consumer application or audio device is started. Keep all generated output in ignored tmp/.
+
+## macOS component build
+
+Use CMake 3.25 or later and Apple's Command Line Tools or Xcode. A non-Xcode generator uses the installed compiler and macOS SDK without requiring the full Xcode application. The pinned SDK remains unchanged.
+
+```sh
+cmake -S . -B tmp/native -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+cmake --build tmp/native --config Release --target audio-plugin-host --parallel 4
+```
+
+This builds the host for the current architecture. Native macOS plugin windows and the fixture remain separate work; compilation alone does not verify installed plugins or device audio.
+
+An installed SonoBus 1.7.2 effect passed macOS x64 discovery, finite nonzero stereo processing, reset, 2118 parameter descriptions, an editable gain change and opaque-state restoration in the same and a new host process. These offline checks use no plugin window or audio device and do not establish application playback timing or load limits.
 
 ## Client and process
 
