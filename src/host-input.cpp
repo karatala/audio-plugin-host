@@ -75,33 +75,43 @@ WindowsHostInput& hostInput() {
 }
 #endif
 
-void readHostBytes(void* output, size_t size) {
+size_t readPlatformInput(char* output, size_t size) {
 #if defined(_WIN32)
+    return hostInput().read(output, size);
+#elif defined(__APPLE__)
+    return readMacHostInput(output, size);
+#elif defined(__linux__)
+    return readLinuxHostInput(output, size);
+#else
+    std::cin.read(output, size); return static_cast<size_t>(std::cin.gcount());
+#endif
+}
+
+void readHostBytes(void* output, size_t size) {
     auto* bytes = static_cast<char*>(output);
     size_t position = 0;
     while (position < size) {
-        const size_t received = hostInput().read(bytes + position, size - position);
+        const size_t received = readPlatformInput(bytes + position, size - position);
         if (!received) throw std::runtime_error("The audio request ended before all data arrived. Reopen the plugin and try again.");
         position += received;
     }
-#else
-    if (!std::cin.read(static_cast<char*>(output), size)) throw std::runtime_error("The audio request ended before all data arrived. Reopen the plugin and try again.");
-#endif
 }
 
 bool readHostLine(std::string& line) {
     line.clear();
 #if defined(_WIN32)
     pumpHostMessages();
+#elif defined(__APPLE__)
+    pumpMacHostEvents();
+#elif defined(__linux__)
+    pumpLinuxHostEvents();
+#endif
     while (true) {
         char character = 0;
-        if (!hostInput().read(&character, 1)) return false;
+        if (!readPlatformInput(&character, 1)) return false;
         if (character == '\n') return true;
         line += character;
         if (line.size() > 256) throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
     }
-#else
-    return static_cast<bool>(std::getline(std::cin, line));
-#endif
 }
 }

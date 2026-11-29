@@ -1,6 +1,6 @@
 # Audio Plugin Host
 
-A native VST3 process with a TypeScript client. The consumer supplies audio blocks, musical events and transport positions. The host owns plugin instances and native resources. It has no score model, application clock, output device, UI framework or user-folder policy.
+A native VST3 process with a TypeScript client. The consumer supplies audio blocks, musical events and transport positions. The host owns plugin instances, native editor windows and their platform resources. It has no score model, application clock, output device, application UI or user-folder policy.
 
 The repository uses its existing GPL-3.0 license. The upstream Git submodule at `vendor/vst3-sdk` pins `v3.8.1_build_84` (`3cdf9ca5d1f5b1b21e0a86832aa4abe55607bd96`) and has its own MIT notice. Initialize the SDK and its upstream dependencies recursively. Third-party plugins retain their own licenses. Develop on `dev`. Consumers pin a commit.
 
@@ -25,9 +25,15 @@ cmake -S . -B tmp/native -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGE
 cmake --build tmp/native --config Release --target audio-plugin-host --parallel 4
 ```
 
-This builds the host for the current architecture. Native macOS plugin windows and the fixture remain separate work; compilation alone does not verify installed plugins or device audio.
+This builds the host for the current architecture. Native macOS window source uses NSView with the same plugin instance. Its Cocoa command loop retains audio requests during ordinary tracking and keeps destructive commands outside active view callbacks. Rebuild the host to use this source; syntax checks alone do not verify installed plugin windows or device audio. The native fixture remains Windows-only.
 
 An installed SonoBus 1.7.2 effect passed macOS x64 discovery, finite nonzero stereo processing, reset, 2118 parameter descriptions, an editable gain change and opaque-state restoration in the same and a new host process. These offline checks use no plugin window or audio device and do not establish application playback timing or load limits.
+
+## Linux editor prerequisites
+
+Linux builds require X11 development headers and libX11, for example `libx11-dev` on Debian/Ubuntu. Native plugin windows use X11 embedding and the VST3 Linux IRunLoop for descriptors and timers. They work with an X11 desktop or XWayland; native Wayland-only embedding is not implemented. No display is opened for audio-only startup. Without an X11 display, keep the same audio instance and use the consumer's generic parameter editor.
+
+The Linux window source has not been compiled or run in the current macOS environment because X11 headers are not installed. Check attachment, resize, focus, close and plugin state on Linux with a matching rebuilt host.
 
 ## Client and process
 
@@ -58,6 +64,6 @@ Run `bun test tests/vst3-effect-chain.test.ts tests/vst3-audio.test.ts` for port
 
 ## Current scope
 
-`Vst3Session.editor("open" | "close" | "status")` controls the view of the same audio instance and returns `{open,revision}`. Windows supports native HWND views, idle events, plugin-requested resizing and detach. macOS/Linux native windows remain open work. `parameters()` returns verified IDs, names, units, step counts, flags, normalized values/defaults and plugin-formatted values. `setParameter(id,value)` queues one normalized edit. All these process requests share the existing queue with audio and opaque state. The consumer owns readable controls, automation timing, capture on close and Undo/Redo. Always save after close, including when the parameter revision did not change.
+`Vst3Session.editor("open" | "close" | "status")` controls the view of the same audio instance and returns `{open,revision}`. Native window code supports Windows HWND, macOS NSView and Linux X11 embedding, with main-thread events, plugin-requested resizing and detach. Mac/Linux source support still needs real-window verification after rebuilding. `parameters()` returns verified IDs, names, units, step counts, flags, normalized values/defaults and plugin-formatted values. `setParameter(id,value)` queues one normalized edit. All these process requests share the existing queue with audio and opaque state. The consumer owns readable controls, automation timing, capture on close and Undo/Redo. Always save after close, including when the parameter revision did not change.
 
 The native fixture checks module discovery, stereo processing, note and parameter offsets, state restore, invalid requests and native window edits. MIDI controls resolve through IMidiMapping. Note On tuning and per-note volume/tuning use the standard VST3 units; unsupported continuous expressions fail explicitly. Portable tests cover the framing and preserved HTTP error messages. Native checks require matching rebuilt host and fixture files. Consumers apply latency compensation. Other expression types remain open. Project integration belongs to consumers. Rachana keeps folder settings, track assignments and shared transport in its own repository.

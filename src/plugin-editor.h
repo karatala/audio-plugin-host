@@ -17,6 +17,15 @@ public:
     virtual bool resize(Steinberg::ViewRect& rect) = 0;
 };
 std::unique_ptr<EditorWindow> createEditorWindow(Steinberg::IPlugView* view);
+void prepareEditorWindowPlatform();
+#if defined(__APPLE__)
+void prepareMacEditorWindowPlatform();
+std::unique_ptr<EditorWindow> createMacEditorWindow(Steinberg::IPlugView* view);
+#elif defined(__linux__)
+void prepareLinuxEditorWindowPlatform();
+std::unique_ptr<EditorWindow> createLinuxEditorWindow(Steinberg::IPlugView* view);
+Steinberg::Linux::IRunLoop* linuxEditorRunLoop();
+#endif
 
 class PluginEditor final : public Steinberg::FObject, public Steinberg::Vst::IComponentHandler, public Steinberg::IPlugFrame {
 public:
@@ -39,6 +48,9 @@ public:
     DEFINE_INTERFACES
         DEF_INTERFACE(Steinberg::Vst::IComponentHandler)
         DEF_INTERFACE(Steinberg::IPlugFrame)
+#if defined(__linux__)
+        if (Steinberg::FUnknownPrivate::iidEqual(_iid, Steinberg::getTUID<Steinberg::Linux::IRunLoop>())) return linuxEditorRunLoop()->queryInterface(_iid, obj);
+#endif
     END_DEFINE_INTERFACES(FObject)
     REFCOUNT_METHODS(FObject)
 private:

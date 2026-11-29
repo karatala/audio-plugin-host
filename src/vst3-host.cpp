@@ -12,6 +12,9 @@
 #include "host-input.h"
 #include "plugin-editor.h"
 #include "plugin-pitch.h"
+#if defined(__linux__)
+#include "editor-run-loop-linux.h"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -33,6 +36,26 @@ namespace RachanaAudio {
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
+
+#if defined(__linux__)
+class PluginApplication final : public HostApplication {
+public:
+    tresult PLUGIN_API queryInterface(const TUID interfaceId, void** object) override {
+        if (FUnknownPrivate::iidEqual(interfaceId, getTUID<Linux::IRunLoop>())) return linuxEditorRunLoop()->queryInterface(interfaceId, object);
+        return HostApplication::queryInterface(interfaceId, object);
+    }
+};
+#else
+using PluginApplication = HostApplication;
+#endif
+class PluginRunLoopLifetime {
+public:
+    ~PluginRunLoopLifetime() {
+#if defined(__linux__)
+        clearLinuxEditorRunLoop();
+#endif
+    }
+};
 
 std::string jsonString(const std::string& value) {
     std::string result = "\"";
@@ -56,6 +79,9 @@ public:
         this->module = VST3::Hosting::Module::create(path, error);
         if (!this->module) throw std::runtime_error("Cannot load the VST3 plugin. Use a complete plugin for this operating system and processor, then scan again.");
         PluginContextFactory::instance().setPluginContext(&this->application);
+#if defined(__linux__)
+        this->module->getFactory().setHostContext(&this->application);
+#endif
         for (const auto& info : this->module->getFactory().classInfos()) if (info.category() == kVstAudioEffectClass && info.ID().toString() == classId) {
             this->provider = owned(new PlugProvider(this->module->getFactory(), info, true));
             break;
@@ -398,8 +424,9 @@ private:
     }
     void checkLatency() const { if (this->processor->getLatencySamples() != this->reportedLatency) throw std::runtime_error("The VST3 plugin changed its audio delay. Stop playback and reopen the instrument, then try again."); }
     uint32 reportedLatency = 0;
-    HostApplication application;
+    PluginApplication application;
     VST3::Hosting::Module::Ptr module;
+    PluginRunLoopLifetime runLoopLifetime;
     IPtr<PlugProvider> provider;
     IPtr<IComponent> component;
     IPtr<IEditController> controller;
@@ -420,7 +447,33 @@ private:
     bool active = false;
 };
 
+bool processHostCommand(Plugin& plugin, const std::string& line) {
+    if (line.size() > 256) throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
+    std::istringstream command(line); command.imbue(std::locale::classic());
+    std::string operation; command >> operation;
+    if (operation == "render") {
+        try { plugin.render(command); }
+        catch (const std::exception& error) { std::cout << "ERROR " << jsonString(error.what()) << '\n' << std::flush; throw; }
+    }
+    else if (operation == "save") plugin.save();
+    else if (operation == "load") plugin.load(command);
+    else if (operation == "reset") {
+        try { plugin.reset(); }
+        catch (const std::exception& error) { std::cout << "ERROR " << jsonString(error.what()) << '\n' << std::flush; throw; }
+    }
+    else if (operation == "editor") plugin.edit(command);
+    else if (operation == "parameters") plugin.describeParameters();
+    else if (operation == "pitch-capabilities") plugin.describePitch();
+    else if (operation == "parameter") plugin.setParameter(command);
+    else if (operation == "close") return false;
+    else throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
+    return true;
+}
+
 int run(const std::vector<std::string>& arguments) {
+#if defined(__linux__)
+    prepareEditorWindowPlatform();
+#endif
     PlugProvider::setErrorStream(&std::cerr);
     if (arguments.size() == 2 && arguments[0] == "--scan") {
         std::string error;
@@ -439,28 +492,12 @@ int run(const std::vector<std::string>& arguments) {
     const double sampleRate = std::stod(arguments[3]);
     if (!std::isfinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) throw std::runtime_error("Cannot use this sample rate. Select a rate from 8000 to 192000 Hz, for example 48000.");
     Plugin plugin(arguments[1], arguments[2], sampleRate);
+#if defined(__APPLE__)
+    runMacHostCommands([&plugin](const std::string& line) { return processHostCommand(plugin, line); });
+#else
     std::string line;
-    while (readHostLine(line)) {
-        if (line.size() > 256) throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
-        std::istringstream command(line); command.imbue(std::locale::classic());
-        std::string operation; command >> operation;
-        if (operation == "render") {
-            try { plugin.render(command); }
-            catch (const std::exception& error) { std::cout << "ERROR " << jsonString(error.what()) << '\n' << std::flush; throw; }
-        }
-        else if (operation == "save") plugin.save();
-        else if (operation == "load") plugin.load(command);
-        else if (operation == "reset") {
-            try { plugin.reset(); }
-            catch (const std::exception& error) { std::cout << "ERROR " << jsonString(error.what()) << '\n' << std::flush; throw; }
-        }
-        else if (operation == "editor") plugin.edit(command);
-        else if (operation == "parameters") plugin.describeParameters();
-        else if (operation == "pitch-capabilities") plugin.describePitch();
-        else if (operation == "parameter") plugin.setParameter(command);
-        else if (operation == "close") return 0;
-        else throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
-    }
+    while (readHostLine(line)) if (!processHostCommand(plugin, line)) break;
+#endif
     return 0;
 }
 

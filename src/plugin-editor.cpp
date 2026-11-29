@@ -11,6 +11,7 @@ bool PluginEditor::open() {
     if (!this->controller) return false;
     if (this->window && this->window->isOpen()) { this->window->show(); return true; }
     this->window.reset();
+    prepareEditorWindowPlatform();
     this->view = owned(this->controller->createView(ViewType::kEditor));
     if (!this->view) return false;
     this->window = createEditorWindow(this->view);

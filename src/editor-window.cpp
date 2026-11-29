@@ -69,10 +69,21 @@ private:
 };
 #endif
 
+void prepareEditorWindowPlatform() {
+#if defined(__APPLE__)
+    prepareMacEditorWindowPlatform();
+#elif defined(__linux__)
+    prepareLinuxEditorWindowPlatform();
+#endif
+}
 std::unique_ptr<EditorWindow> createEditorWindow(IPlugView* view) {
 #if defined(_WIN32)
     auto window = std::make_unique<WindowsEditorWindow>(view);
     if (window->isOpen()) return window;
+#elif defined(__APPLE__)
+    return createMacEditorWindow(view);
+#elif defined(__linux__)
+    return createLinuxEditorWindow(view);
 #endif
     return nullptr;
 }
