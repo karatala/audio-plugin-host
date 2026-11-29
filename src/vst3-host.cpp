@@ -366,6 +366,20 @@ public:
         std::cout << "EDITOR " << (this->editor->isOpen() ? 1 : 0) << ' ' << this->editor->revision() << '\n' << std::flush;
     }
 
+    void describeMidiControllers() {
+        const auto mapping = U::cast<IMidiMapping>(this->controller);
+        std::cout << "MIDI-CONTROLLERS [";
+        bool first = true;
+        if (mapping) for (int32 controller = 0; controller < 128; controller++) {
+            ParamID parameter = 0;
+            if (mapping->getMidiControllerAssignment(0, 0, static_cast<CtrlNumber>(controller), parameter) != kResultOk) continue;
+            if (!first) std::cout << ',';
+            first = false;
+            std::cout << controller;
+        }
+        std::cout << "]\n" << std::flush;
+    }
+
     void describeParameters() {
         this->flushEditorChanges();
         std::ostringstream description; description.imbue(std::locale::classic()); description << std::setprecision(17) << '[';
@@ -653,6 +667,7 @@ bool processHostCommand(Plugin& plugin, const std::string& line) {
     else if (operation == "editor") plugin.edit(command);
     else if (operation == "parameters") plugin.describeParameters();
     else if (operation == "pitch-capabilities") plugin.describePitch();
+    else if (operation == "midi-controllers") plugin.describeMidiControllers();
     else if (operation == "parameter") plugin.setParameter(command);
     else if (operation == "parameter-conversion") plugin.convertParameter(command);
     else if (operation == "recording-config" || operation == "recording-gesture" || operation == "recording-drain") {

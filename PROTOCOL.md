@@ -17,6 +17,7 @@ Headers use ASCII with LF. Binary fields use little-endian order. The caller ser
 | `editor open\n`, `editor close\n`, `editor status\n` | None | `EDITOR open revision\n` |
 | `parameters\n` | None | `PARAMETERS byteLength\n`, then UTF-8 JSON |
 | `pitch-capabilities\n` | None | `PITCH noteTuning channelPitch\n` |
+| `midi-controllers\n` | None | `MIDI-CONTROLLERS [controller,...]\n` |
 | `parameter id value\n` | None | `EDITOR open revision\n` |
 | `parameter-conversion id normalized value\n` | None | `PARAMETER_CONVERSION byteLength\n`, then UTF-8 JSON |
 | `parameter-conversion id plain value\n` | None | Same conversion response |
@@ -27,6 +28,10 @@ Headers use ASCII with LF. Binary fields use little-endian order. The caller ser
 | `close\n` | None | Process exits |
 
 Frames are 1-4096. Positions are caller-owned; sample position is a nonnegative integer, quarter position is finite and tempo is positive. Playing is 0 or 1. Each event count is at most 4096. Event offsets are integers within the current block. Sort each list by offset and retain order at equal offsets. The native host merges notes and expressions in offset order. At equal offsets, existing-note expressions precede old Note Off events, then come new Note On events and their expressions. A Note Off for a note created at that instant follows its Note On and expressions, preserving a true zero-length note. Held IDs distinguish a reused-ID retrigger from that case. Thus a previous same-key release at that boundary cannot cancel a new attack, including in plugins that release by MIDI key instead of note ID. Retain order within each group without shifting offsets or adding frames. A failed render returns `ERROR "message"\n`, then the process exits; stderr retains developer diagnostics.
+
+`midi-controllers` queries the current controller's `IMidiMapping` for event input bus 0, channel 0 and MIDI CC numbers 0-127. Its JSON list is strictly increasing, contains no duplicate and has at most 128 integer values. An unavailable mapping interface returns `[]`. The JSON part is at most 1024 bytes; only this pipe reply has a larger line bound than ordinary 256-byte headers. The query performs no controller writes, DSP call, pending-edit flush, state capture, reset or transport advance. Query again after loading a preset or applying a parameter recipe when that recipe can change MIDI mappings. This reports only assignments usable by the host's existing mapped-CC render path, not raw MIDI-event or other-channel support. Ordinary rendering still skips an unmapped controller without stopping notes or audio.
+
+`Vst3Session.midiControllers()` and `Vst3RemoteSession.midiControllers()` return detached number lists on the existing instance. The remote request is body-free GET with `X-VST3-Operation: midi-controllers` on the same authenticated capability and pending-operation guard. HTTP returns the bounded JSON list with no-store caching; other methods for this operation are rejected. It does not create a plugin or replace ordinary state GET. Malformed mapping replies fail the pipe session or retire the remote capability. The consumer owns preflight rejection of required sampled controllers.
 
 Each 28-byte note record has five uint32 values: on (0 or 1), frame offset, MIDI channel (0-15), pitch (0-127), and note ID (0-2147483647), followed by float32 velocity (0-1) and float32 tuning in cents (-12000 to 12000). Each 16-byte parameter record has uint32 parameter ID, uint32 frame offset and float64 normalized value (0-1), or the exact float64 value -1 for an atomic saved-value restore. No other negative value is valid.
 

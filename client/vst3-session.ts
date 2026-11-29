@@ -5,6 +5,7 @@ import type { Vst3State } from "./vst3-state";
 import { decodeVst3Parameters, isVst3ParameterValue, parseVst3EditorStatus, vst3MaxParameterBytes, type Vst3EditorStatus } from "./vst3-editor";
 import { Vst3ProcessError } from "./vst3-errors";
 import { parseVst3PitchCapabilitiesLine, type Vst3PitchCapabilities } from "./vst3-pitch";
+import { decodeVst3MidiControllers, vst3MaxMidiControllerBytes } from "./vst3-midi-mapping";
 import { decodeVst3AudioInputBuses, validateVst3AudioInputs, vst3MaxAudioInputBusBytes, type Vst3AudioInputBus } from "./vst3-buses";
 import { decodeVst3ParameterConversion, encodeVst3ParameterConversionRequest, Vst3ParameterConversionError, vst3MaxParameterConversionBytes, type Vst3ParameterConversionRequest } from "./vst3-parameter-conversion";
 import { decodeVst3RecordingSnapshot, encodeVst3RecordingConfig, encodeVst3ParameterGesture, Vst3ParameterRecordingError, vst3MaxRecordingBytes, type Vst3RecordingConfig, type Vst3ParameterGesture } from "./vst3-parameter-recording";
@@ -58,10 +59,10 @@ export class Vst3Session {
     this.wake = null;
     if (this.failure) throw this.failure;
   }
-  private async line() {
+  private async line(maximum = 256) {
     while (true) {
       const end = this.buffer.indexOf(10);
-      if (end > 256 || end < 0 && this.buffer.length > 256) throw new Error("Cannot read the plugin response. Reopen the plugin and try again.");
+      if (end > maximum || end < 0 && this.buffer.length > maximum) throw new Error("Cannot read the plugin response. Reopen the plugin and try again.");
       if (end >= 0) { const result = this.buffer.toString("utf8", 0, end); this.buffer = this.buffer.subarray(end + 1); return result; }
       await this.wait();
     }
@@ -134,6 +135,14 @@ export class Vst3Session {
   }
   pitchCapabilities(): Promise<Vst3PitchCapabilities> {
     return this.operation(async () => { this.child.stdin.write("pitch-capabilities\n"); return parseVst3PitchCapabilitiesLine(await this.line()); });
+  }
+  midiControllers(): Promise<number[]> {
+    return this.operation(async () => {
+      this.child.stdin.write("midi-controllers\n");
+      const prefix = "MIDI-CONTROLLERS ", reply = await this.line(prefix.length + vst3MaxMidiControllerBytes);
+      if (!reply.startsWith(prefix)) throw new Error("Cannot read this plugin's MIDI controller assignments. Reopen the plugin and try again.");
+      return decodeVst3MidiControllers(new TextEncoder().encode(reply.slice(prefix.length)));
+    });
   }
   parameters() {
     return this.operation(async () => {

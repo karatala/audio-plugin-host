@@ -56,6 +56,43 @@ test("pipe session sends indexed auxiliary PCM once and retains the live process
   } finally { fixture.dispose(); }
 });
 
+test("pipe MIDI mappings follow exact state load and a fragmented full controller list before queued audio", async () => {
+  const fixture = pipeFixture();
+  try {
+    fixture.stdout.write(fixture.status("READY", [])); await fixture.session.ready;
+    const loading = fixture.session.load({ component: Uint8Array.of(7, 8), controller: Uint8Array.of(9) });
+    await fixture.waitWrites(3); expect(new TextDecoder().decode(fixture.writes[0])).toBe("load 2 1\n");
+    fixture.stdout.write(fixture.status("OK", [], 23)); await loading;
+    const reading = fixture.session.midiControllers();
+    const samples = Float32Array.of(-0, 1.25), rendering = fixture.session.render({ samples, samplePosition: 0, quarterPosition: 0, tempo: 120, playing: true });
+    await fixture.waitWrites(4); expect(new TextDecoder().decode(fixture.writes[3])).toBe("midi-controllers\n");
+    const controllers = Array.from({ length: 128 }, (_unused, idx) => idx), reply = `MIDI-CONTROLLERS ${JSON.stringify(controllers)}\n`;
+    expect(reply.length).toBeGreaterThan(256);
+    fixture.stdout.write(reply.slice(0, 300)); await Promise.resolve(); fixture.stdout.write(reply.slice(300));
+    expect(await reading).toEqual(controllers);
+    await fixture.waitWrites(5); expect(decodeVst3Render(fixture.writes[4]).samples).toEqual(samples);
+    fixture.stdout.write("AUDIO 8\n"); fixture.stdout.write(encodeVst3Samples(samples)); expect(await rendering).toEqual(samples);
+    expect(fixture.kills).toBe(0);
+  } finally { fixture.dispose(); }
+});
+
+test("pipe MIDI mappings reject malformed lists or oversized replies without changing ordinary header limits", async () => {
+  for (const reply of ["MIDI-CONTROLLERS [4,4]\n", "MIDI-CONTROLLERS " + " ".repeat(1025), "MIDI-CONTROLLERS [128]\n", "MIDI-CONTROLLER []\n"]) {
+    const fixture = pipeFixture();
+    try {
+      fixture.stdout.write(fixture.status("READY", [])); await fixture.session.ready;
+      const reading = fixture.session.midiControllers(); await fixture.waitWrites(1); fixture.stdout.write(reply);
+      await expect(reading).rejects.toThrow(); expect(fixture.kills).toBe(1);
+    } finally { fixture.dispose(); }
+  }
+  const fixture = pipeFixture();
+  try {
+    fixture.stdout.write(fixture.status("READY", [])); await fixture.session.ready;
+    const reading = fixture.session.editor("status"); await fixture.waitWrites(1); fixture.stdout.write("EDITOR " + "1".repeat(257));
+    await expect(reading).rejects.toThrow("plugin response"); expect(fixture.kills).toBe(1);
+  } finally { fixture.dispose(); }
+});
+
 test("pipe parameter restore retains the same process and original sample offset after corrected validation", async () => {
   const fixture = pipeFixture();
   try {

@@ -4,6 +4,7 @@ import { Vst3ProcessError } from "./vst3-errors";
 import { parseVst3PitchCapabilities, parseVst3PitchCapabilitiesHeader, type Vst3PitchCapabilities } from "./vst3-pitch";
 import { parseVst3AudioInputBuses, parseVst3AudioInputBusesHeader, validateVst3AudioInputs, Vst3AudioInputError, type Vst3AudioInputBus } from "./vst3-buses";
 import { decodeVst3Parameters } from "./vst3-editor";
+import { decodeVst3MidiControllers } from "./vst3-midi-mapping";
 import { decodeVst3ParameterConversion, encodeVst3ParameterConversionRequest, Vst3ParameterConversionError, type Vst3ParameterConversionRequest } from "./vst3-parameter-conversion";
 import { decodeVst3RecordingSnapshot, encodeVst3RecordingConfig, encodeVst3ParameterGesture, Vst3ParameterRecordingError, type Vst3RecordingConfig, type Vst3ParameterGesture } from "./vst3-parameter-recording";
 
@@ -41,6 +42,11 @@ export class Vst3RemoteSession {
   async load(state: Vst3State) { await this.operation("PUT", encodeVst3State(state)); }
   async reset() { await this.operation("PATCH"); }
   async parameters() { return decodeVst3Parameters(await this.operation("GET", undefined, "parameters")); }
+  async midiControllers() {
+    const response = await this.operation("GET", undefined, "midi-controllers");
+    try { return decodeVst3MidiControllers(response); }
+    catch (error) { void this.close().catch(() => {}); throw error; }
+  }
   async convertParameter(request: Vst3ParameterConversionRequest) {
     const bytes = encodeVst3ParameterConversionRequest(request), id = request.id;
     const response = await this.operation("POST", bytes, "parameter-conversion");
@@ -57,7 +63,7 @@ export class Vst3RemoteSession {
     try { return decodeVst3RecordingSnapshot(bytes); }
     catch (error) { if (!(error instanceof Vst3ParameterRecordingError)) void this.close().catch(() => {}); throw error; }
   }
-  private async operation(method: string, bytes?: Uint8Array<ArrayBuffer>, operation?: "parameters" | "parameter-conversion" | "recording-config" | "recording-drain" | "recording-gesture") {
+  private async operation(method: string, bytes?: Uint8Array<ArrayBuffer>, operation?: "parameters" | "parameter-conversion" | "recording-config" | "recording-drain" | "recording-gesture" | "midi-controllers") {
     if (this.closed) throw new Error("The plugin was closed. Reopen it before sending more audio.");
     if (this.pending) throw new Error("The previous plugin audio block is still pending. Wait for its response before sending the next block.");
     const controller = new AbortController();
