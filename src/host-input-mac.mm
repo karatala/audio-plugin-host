@@ -162,7 +162,7 @@ private:
     static bool safeNested(const std::string& line) {
         std::istringstream command(line);
         std::string operation, action, extra; command >> operation;
-        if (operation == "render" || operation == "save" || operation == "parameters" || operation == "parameter" || operation == "pitch-capabilities") return true;
+        if (operation == "render" || operation == "save" || operation == "parameters" || operation == "parameter" || operation == "parameter-conversion" || operation == "pitch-capabilities" || operation == "recording-config" || operation == "recording-gesture" || operation == "recording-drain") return true;
         return operation == "editor" && command >> action && action == "status" && !(command >> extra);
     }
     void dispatch(const std::string& line) {

@@ -5,6 +5,8 @@ import { PassThrough } from "node:stream";
 import { Vst3Session } from "../client/vst3-session";
 import { decodeVst3Render, encodeVst3Samples } from "../client/vst3-audio";
 import type { Vst3AudioInputBus } from "../client/vst3-buses";
+import { decodeVst3ParameterConversionRequest, Vst3ParameterConversionError } from "../client/vst3-parameter-conversion";
+import { decodeVst3ParameterGesture, Vst3ParameterRecordingError, type Vst3RecordingSnapshot } from "../client/vst3-parameter-recording";
 
 const inputBuses = (): Vst3AudioInputBus[] => [{ index: 0, name: "Main", channels: 2, kind: "main" }, { index: 3, name: "Внешний вход", channels: 1, kind: "aux" }];
 function pipeFixture() {
@@ -71,4 +73,58 @@ test("pipe session rejects missing, oversized and malformed bus descriptions bef
     try { fixture.stdout.write(Buffer.from(response, "latin1")); await expect(fixture.session.ready).rejects.toThrow(); expect(fixture.kills).toBe(1); }
     finally { fixture.dispose(); }
   }
+});
+
+test("pipe conversions retain exact plugin values and keep the same process after a rejected text conversion", async () => {
+  const fixture = pipeFixture();
+  const reply = (value: unknown) => { const bytes = new TextEncoder().encode(JSON.stringify(value)); fixture.stdout.write(`PARAMETER_CONVERSION ${bytes.length}\n`); fixture.stdout.write(bytes.subarray(0, 3)); fixture.stdout.write(bytes.subarray(3)); };
+  try {
+    fixture.stdout.write(fixture.status("READY", [])); await fixture.session.ready;
+    await expect(fixture.session.convertParameter({ id: 17, kind: "plain", value: NaN })).rejects.toThrow(Vst3ParameterConversionError); expect(fixture.writes).toEqual([]);
+    const rejected = fixture.session.convertParameter({ id: 17, kind: "text", text: "wrong 🎹" }); await fixture.waitWrites(1);
+    expect(decodeVst3ParameterConversionRequest(fixture.writes[0])).toEqual({ id: 17, kind: "text", text: "wrong 🎹" });
+    reply({ error: 'Cannot convert "wrong 🎹". Use a displayed value such as 440 Hz.' }); await expect(rejected).rejects.toThrow(Vst3ParameterConversionError); expect(fixture.kills).toBe(0);
+    const converting = fixture.session.convertParameter({ id: 17, kind: "plain", value: 440 }); await fixture.waitWrites(2);
+    const value = { id: 17, normalized: 0.371, plain: 440, display: "440 Гц", units: "Гц" }; reply(value); expect(await converting).toEqual(value);
+    const reading = fixture.session.editor("status"); await fixture.waitWrites(3); fixture.stdout.write("EDITOR 1 7\n"); expect(await reading).toEqual({ open: true, revision: 7 });
+    expect(fixture.writes.map(bytes => new TextDecoder().decode(bytes))).toEqual(["parameter-conversion 17 text 10\nwrong 🎹", "parameter-conversion 17 plain 440\n", "editor status\n"]); expect(fixture.kills).toBe(0);
+  } finally { fixture.dispose(); }
+});
+
+test("recording config drains the prior generation and preserves exact applied events after reset on the same process", async () => {
+  const fixture = pipeFixture();
+  const respond = (prefix: "RECORDING" | "RECORDING_ERROR", value: unknown) => { const bytes = new TextEncoder().encode(JSON.stringify(value)); fixture.stdout.write(`${prefix} ${bytes.length}\n`); fixture.stdout.write(bytes); };
+  try {
+    fixture.stdout.write(fixture.status("READY", [])); await fixture.session.ready;
+    const config = { generation: 7, mode: "latch" as const, parameterIds: [17, 18], readParameterIds: [17] };
+    await expect(fixture.session.configureRecording({ ...config, readParameterIds: [99] })).rejects.toThrow(Vst3ParameterRecordingError); expect(fixture.writes).toEqual([]);
+    const configuring = fixture.session.configureRecording(config); await fixture.waitWrites(1);
+    expect(new TextDecoder().decode(fixture.writes[0].subarray(0, fixture.writes[0].indexOf(10) + 1))).toBe("recording-config 7 latch 2 1\n");
+    const previous: Vst3RecordingSnapshot = { generation: 6, events: [{ generation: 6, sequence: 12, kind: "end", id: 17, value: 0.25, samplePosition: 512, quarterPosition: 1 }], error: null };
+    respond("RECORDING", previous); expect(await configuring).toEqual(previous);
+    const gesture = fixture.session.gestureParameters({ generation: 7, kind: "change", values: [{ id: 17, value: 0.3 }, { id: 18, value: 0.7 }] }); await fixture.waitWrites(2); fixture.stdout.write("RECORDING_OK\n"); await gesture;
+    const resetting = fixture.session.reset(); await fixture.waitWrites(3); fixture.stdout.write(fixture.status("OK", [])); await resetting;
+    const draining = fixture.session.drainRecording(); await fixture.waitWrites(4); expect(new TextDecoder().decode(fixture.writes[3])).toBe("recording-drain\n");
+    const snapshot: Vst3RecordingSnapshot = { generation: 7, events: [{ generation: 7, sequence: 13, kind: "begin", id: 17, value: 0.3, samplePosition: 512, quarterPosition: 1 }, { generation: 7, sequence: 14, kind: "change", id: 17, value: 0.7, samplePosition: 512, quarterPosition: 1 }, { generation: 7, sequence: 15, kind: "end", id: 17, value: 0.7, samplePosition: 1024, quarterPosition: 2 }], error: null };
+    respond("RECORDING", snapshot); expect(await draining).toEqual(snapshot); expect(fixture.kills).toBe(0);
+    const stale = fixture.session.gestureParameters({ generation: 6, kind: "end", values: [{ id: 17, value: 0.7 }] }); await fixture.waitWrites(5); respond("RECORDING_ERROR", { error: "Recording changed. Start this gesture again." }); await expect(stale).rejects.toThrow(Vst3ParameterRecordingError);
+    const next = fixture.session.drainRecording(); await fixture.waitWrites(6); respond("RECORDING", { generation: 7, events: [], error: "The recording buffer is full. Restart recording." }); expect((await next).error).toContain("buffer is full"); expect(fixture.kills).toBe(0);
+    const audio = { samples: Float32Array.of(0.25, -0.25), samplePosition: 1024, quarterPosition: 2, tempo: 120, playing: true };
+    const rendering = fixture.session.render(audio); await fixture.waitWrites(7); fixture.stdout.write("AUDIO 8\n"); fixture.stdout.write(encodeVst3Samples(audio.samples)); expect(await rendering).toEqual(audio.samples); expect(fixture.kills).toBe(0);
+  } finally { fixture.dispose(); }
+});
+
+test("pipe release phases retain fixed targets after empty metadata without another parameter lookup or ordinary write", async () => {
+  const fixture = pipeFixture();
+  try {
+    fixture.stdout.write(fixture.status("READY", [])); await fixture.session.ready;
+    const reading = fixture.session.parameters(); await fixture.waitWrites(1); fixture.stdout.write("PARAMETERS 2\n[]"); expect(await reading).toEqual([]);
+    for (const [idx, kind] of (["end", "cancel"] as const).entries()) {
+      const release = fixture.session.gestureParameters({ kind, values: [{ id: 17, value: 0.5 }, { id: 18, value: 0.5 }] }); await fixture.waitWrites(idx + 2);
+      expect(decodeVst3ParameterGesture(fixture.writes[idx + 1])).toEqual({ kind, values: [{ id: 17, value: 0.5 }, { id: 18, value: 0.5 }] }); fixture.stdout.write("RECORDING_OK\n"); await release;
+    }
+    expect(fixture.writes).toHaveLength(3); expect(fixture.kills).toBe(0);
+    const packet = { samples: Float32Array.of(0.25, -0.25), samplePosition: 0, quarterPosition: 0, tempo: 120, playing: true };
+    const audio = fixture.session.render(packet); await fixture.waitWrites(4); fixture.stdout.write("AUDIO 8\n"); fixture.stdout.write(encodeVst3Samples(packet.samples)); expect(await audio).toEqual(packet.samples); expect(fixture.kills).toBe(0);
+  } finally { fixture.dispose(); }
 });

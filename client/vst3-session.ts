@@ -6,6 +6,8 @@ import { decodeVst3Parameters, isVst3ParameterValue, parseVst3EditorStatus, vst3
 import { Vst3ProcessError } from "./vst3-errors";
 import { parseVst3PitchCapabilitiesLine, type Vst3PitchCapabilities } from "./vst3-pitch";
 import { decodeVst3AudioInputBuses, validateVst3AudioInputs, vst3MaxAudioInputBusBytes, type Vst3AudioInputBus } from "./vst3-buses";
+import { decodeVst3ParameterConversion, encodeVst3ParameterConversionRequest, Vst3ParameterConversionError, vst3MaxParameterConversionBytes, type Vst3ParameterConversionRequest } from "./vst3-parameter-conversion";
+import { decodeVst3RecordingSnapshot, encodeVst3RecordingConfig, encodeVst3ParameterGesture, Vst3ParameterRecordingError, vst3MaxRecordingBytes, type Vst3RecordingConfig, type Vst3ParameterGesture } from "./vst3-parameter-recording";
 export type { Vst3State } from "./vst3-state";
 
 export class Vst3RenderError extends Error {}
@@ -144,6 +146,45 @@ export class Vst3Session {
   setParameter(id: number, value: number): Promise<Vst3EditorStatus> {
     if (!isVst3ParameterValue(id, value)) return Promise.reject(new Error("Cannot change this plugin parameter. Select an editable parameter and a value from 0 to 1, for example 0.5."));
     return this.operation(async () => { this.child.stdin.write(`parameter ${id} ${value}\n`); return parseVst3EditorStatus(await this.line()); });
+  }
+  convertParameter(request: Vst3ParameterConversionRequest) {
+    let data: Uint8Array;
+    try { data = encodeVst3ParameterConversionRequest(request); } catch (error) { return Promise.reject(error); }
+    const id = request.id;
+    return this.operation(async () => {
+      this.child.stdin.write(data);
+      const matched = /^PARAMETER_CONVERSION (\d+)$/.exec(await this.line());
+      if (!matched || Number(matched[1]) > vst3MaxParameterConversionBytes) throw new Error("Cannot read the converted plugin value. Reopen the plugin and try again.");
+      return this.bytes(Number(matched[1]));
+    }).then(bytes => {
+      try { return decodeVst3ParameterConversion(bytes, id); }
+      catch (error) { if (!(error instanceof Vst3ParameterConversionError)) this.fail(error instanceof Error ? error : new Error(String(error))); throw error; }
+    });
+  }
+  configureRecording(config: Vst3RecordingConfig) {
+    let data: Uint8Array;
+    try { data = encodeVst3RecordingConfig(config); } catch (error) { return Promise.reject(error); }
+    return this.recordingRequest(data, true).then(snapshot => snapshot!);
+  }
+  drainRecording() { return this.recordingRequest(new TextEncoder().encode("recording-drain\n"), true).then(snapshot => snapshot!); }
+  gestureParameters(gesture: Vst3ParameterGesture): Promise<void> {
+    let data: Uint8Array;
+    try { data = encodeVst3ParameterGesture(gesture); } catch (error) { return Promise.reject(error); }
+    return this.recordingRequest(data, false).then(() => {});
+  }
+  private recordingRequest(data: Uint8Array, snapshot: boolean) {
+    return this.operation(async () => {
+      this.child.stdin.write(data);
+      const line = await this.line();
+      if (line === "RECORDING_OK" && !snapshot) return null;
+      const matched = /^(RECORDING|RECORDING_ERROR) (\d+)$/.exec(line);
+      if (!matched || matched[1] === "RECORDING" && !snapshot || Number(matched[2]) > vst3MaxRecordingBytes) throw new Error("Cannot read this plugin recording. Keep the project open and restart recording.");
+      return this.bytes(Number(matched[2]));
+    }).then(bytes => {
+      if (bytes === null) return null;
+      try { return decodeVst3RecordingSnapshot(bytes); }
+      catch (error) { if (!(error instanceof Vst3ParameterRecordingError)) this.fail(error instanceof Error ? error : new Error(String(error))); throw error; }
+    });
   }
   dispose() { if (this.closed) return; this.closed = true; this.failure = new Error("The plugin was closed. Reopen it before sending more audio."); this.wake?.(); this.child.kill(); }
 }

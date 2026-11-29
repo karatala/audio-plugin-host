@@ -4,6 +4,8 @@ import { Vst3ProcessError } from "./vst3-errors";
 import { parseVst3PitchCapabilities, parseVst3PitchCapabilitiesHeader, type Vst3PitchCapabilities } from "./vst3-pitch";
 import { parseVst3AudioInputBuses, parseVst3AudioInputBusesHeader, validateVst3AudioInputs, Vst3AudioInputError, type Vst3AudioInputBus } from "./vst3-buses";
 import { decodeVst3Parameters } from "./vst3-editor";
+import { decodeVst3ParameterConversion, encodeVst3ParameterConversionRequest, Vst3ParameterConversionError, type Vst3ParameterConversionRequest } from "./vst3-parameter-conversion";
+import { decodeVst3RecordingSnapshot, encodeVst3RecordingConfig, encodeVst3ParameterGesture, Vst3ParameterRecordingError, type Vst3RecordingConfig, type Vst3ParameterGesture } from "./vst3-parameter-recording";
 
 export interface Vst3RemoteSessionInfo { endpoint: string; sessionId: string; latencySamples: number; tailSamples: number; pitchCapabilities: Vst3PitchCapabilities; audioInputBuses: Vst3AudioInputBus[]; retriesUsed?: number; }
 
@@ -39,7 +41,23 @@ export class Vst3RemoteSession {
   async load(state: Vst3State) { await this.operation("PUT", encodeVst3State(state)); }
   async reset() { await this.operation("PATCH"); }
   async parameters() { return decodeVst3Parameters(await this.operation("GET", undefined, "parameters")); }
-  private async operation(method: string, bytes?: Uint8Array<ArrayBuffer>, operation?: "parameters") {
+  async convertParameter(request: Vst3ParameterConversionRequest) {
+    const bytes = encodeVst3ParameterConversionRequest(request), id = request.id;
+    const response = await this.operation("POST", bytes, "parameter-conversion");
+    try { return decodeVst3ParameterConversion(response, id); }
+    catch (error) { if (!(error instanceof Vst3ParameterConversionError)) void this.close().catch(() => {}); throw error; }
+  }
+  async configureRecording(config: Vst3RecordingConfig) { return this.recordingSnapshot(await this.operation("POST", encodeVst3RecordingConfig(config), "recording-config")); }
+  async drainRecording() { return this.recordingSnapshot(await this.operation("GET", undefined, "recording-drain")); }
+  async gestureParameters(gesture: Vst3ParameterGesture): Promise<void> {
+    const bytes = await this.operation("POST", encodeVst3ParameterGesture(gesture), "recording-gesture");
+    if (bytes.length) { void this.close().catch(() => {}); throw new Error("Cannot read the plugin gesture response. Reopen the plugin and restart recording."); }
+  }
+  private recordingSnapshot(bytes: Uint8Array) {
+    try { return decodeVst3RecordingSnapshot(bytes); }
+    catch (error) { if (!(error instanceof Vst3ParameterRecordingError)) void this.close().catch(() => {}); throw error; }
+  }
+  private async operation(method: string, bytes?: Uint8Array<ArrayBuffer>, operation?: "parameters" | "parameter-conversion" | "recording-config" | "recording-drain" | "recording-gesture") {
     if (this.closed) throw new Error("The plugin was closed. Reopen it before sending more audio.");
     if (this.pending) throw new Error("The previous plugin audio block is still pending. Wait for its response before sending the next block.");
     const controller = new AbortController();
@@ -48,7 +66,14 @@ export class Vst3RemoteSession {
     try {
       const response = await this.request(this.info.endpoint, { method, headers: { Authorization: `Bearer ${this.info.sessionId}`, "Content-Type": "application/octet-stream", ...operation ? { "X-VST3-Operation": operation } : {} }, body: bytes, signal: controller.signal, cache: "no-store" });
       if (!response.ok) {
-        if (response.status === 422 && response.headers.get("Content-Type")?.includes("application/json")) { const detail: unknown = await response.json(); if (detail && typeof detail === "object" && "invalidInputs" in detail && detail.invalidInputs === true && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) throw new Vst3AudioInputError(detail.error); }
+        if (response.status === 422 && response.headers.get("Content-Type")?.includes("application/json")) {
+          const detail: unknown = await response.json();
+          if (detail && typeof detail === "object" && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) {
+            if (operation?.startsWith("recording-") && "invalidParameterRecording" in detail && detail.invalidParameterRecording === true) throw new Vst3ParameterRecordingError(detail.error);
+            if (operation === "parameter-conversion" && "invalidParameterConversion" in detail && detail.invalidParameterConversion === true) throw new Vst3ParameterConversionError(detail.error);
+            if ("invalidInputs" in detail && detail.invalidInputs === true) throw new Vst3AudioInputError(detail.error);
+          }
+        }
         if (response.status === 502 && response.headers.get("Content-Type")?.includes("application/json")) { const detail: unknown = await response.json(); if (detail && typeof detail === "object" && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) throw "retryable" in detail && detail.retryable === true ? new Vst3ProcessError(detail.error) : new Error(detail.error); }
         throw new Error(method === "PUT" ? "Cannot restore this VST3 preset. Install the matching plugin version or choose another preset." : method === "PATCH" ? "Cannot reset this VST3 plugin. Reopen it and try again." : method === "GET" ? "Cannot save this VST3 preset. Keep the project open, reopen the plugin and try again." : "Cannot process audio with this VST3 plugin. Reopen it or select another plugin.");
       }
@@ -58,7 +83,7 @@ export class Vst3RemoteSession {
       else if (method === "GET" && response.headers.has("X-VST3-Pitch-Capabilities")) this.currentPitchCapabilities = parseVst3PitchCapabilitiesHeader(response.headers.get("X-VST3-Pitch-Capabilities"));
       return output;
     } catch (error) {
-      if (error instanceof Vst3AudioInputError) throw error;
+      if (error instanceof Vst3AudioInputError || error instanceof Vst3ParameterConversionError || error instanceof Vst3ParameterRecordingError) throw error;
       const failure = controller.signal.aborted ? controller.signal.reason : error instanceof TypeError ? new Vst3ProcessError("Cannot reach the VST3 audio process. Reopen the plugin in the desktop application and try again.") : error;
       void this.close().catch(() => {});
       throw failure;

@@ -72,6 +72,12 @@ void readBytes(void* output, size_t size) {
     readHostBytes(output, size);
 }
 
+class ParameterRecordingError : public std::runtime_error { public: using std::runtime_error::runtime_error; };
+void writeRecordingError(const std::string& message) {
+    const auto bytes = "{\"error\":" + jsonString(message) + '}';
+    std::cout << "RECORDING_ERROR " << bytes.size() << '\n'; std::cout.write(bytes.data(), bytes.size()); std::cout.flush();
+}
+
 class Plugin {
 public:
     Plugin(const std::string& path, const std::string& classId, double sampleRate, bool protectAutomationState = false) : sampleRate(sampleRate), protectAutomationState(protectAutomationState) {
@@ -158,6 +164,15 @@ public:
         this->outputParameters.clearQueue();
         this->editor->feed(this->parameters);
         this->retainManualAutomationValues();
+        this->editor->recording().beginBlock(playing != 0, samplePosition, quarterPosition, frames, tempo, this->sampleRate);
+        if (playing && this->editor->recording().mode() != "read") for (const auto& baseline : this->editor->recording().baselines()) this->automationBaseline.emplace(baseline.first, baseline.second);
+        for (const auto id : this->editor->recording().restores()) {
+            const auto baseline = this->automationBaseline.find(id);
+            if (baseline == this->automationBaseline.end()) continue;
+            int32 queueIndex = 0, pointIndex = 0;
+            this->parameters.addParameterData(id, queueIndex)->addPoint(0, baseline->second, pointIndex);
+            this->editor->setControllerParameter(id, baseline->second);
+        }
         std::vector<Event> inputEvents;
         inputEvents.reserve(noteCount + controlCount);
         for (uint32_t idx = 0; idx < noteCount; idx++) {
@@ -175,6 +190,7 @@ public:
             uint32_t fields[2]; double value = 0;
             readBytes(fields, sizeof(fields)); readBytes(&value, sizeof(value));
             if (fields[1] >= frames || !std::isfinite(value) || (value != -1 && (value < 0 || value > 1))) throw std::runtime_error("Cannot read a plugin parameter. Use a value from 0 to 1, for example 0.5, or the saved-value restore command, and try again.");
+            if (this->editor->recording().suppresses(fields[0])) continue;
             int32 queueIndex = 0, pointIndex = 0;
             if (value == -1) {
                 if (!this->controller) continue;
@@ -191,7 +207,12 @@ public:
                 if (!std::isfinite(value) || value < 0 || value > 1) continue;
             } else if (this->protectAutomationState && this->controller && !this->automationBaseline.count(fields[0])) this->automationBaseline[fields[0]] = this->controller->getParamNormalized(fields[0]);
             this->parameters.addParameterData(fields[0], queueIndex)->addPoint(fields[1], value, pointIndex);
-            if (this->controller) this->controller->setParamNormalized(fields[0], value);
+            if (this->controller) this->editor->setControllerParameter(fields[0], value);
+        }
+        for (const auto& value : this->editor->recording().held()) {
+            int32 queueIndex = 0, pointIndex = 0;
+            this->parameters.addParameterData(value.first, queueIndex)->addPoint(0, value.second, pointIndex);
+            if (this->controller) this->editor->setControllerParameter(value.first, value.second);
         }
         for (uint32_t idx = 0; idx < controlCount; idx++) {
             uint32_t fields[4]; double value = 0;
@@ -262,6 +283,7 @@ public:
             if (!std::isfinite(value)) throw std::runtime_error("The plugin returned invalid audio. Stop playback and select another plugin.");
             samples[idx * 2 + channel] = value;
         }
+        this->editor->recording().endBlock();
         std::cout << "AUDIO " << samples.size() * sizeof(float) << '\n';
         std::cout.write(reinterpret_cast<const char*>(samples.data()), samples.size() * sizeof(float));
         std::cout.flush();
@@ -286,7 +308,13 @@ public:
 
     void reset() {
         this->flushEditorChanges();
+        this->editor->recording().finish();
+        this->editor->clearParameterGestures();
         this->flushAutomationValues(this->automationBaseline); this->automationBaseline.clear();
+        if (this->controller) for (const auto& baseline : this->editor->recording().baselines()) {
+            const auto value = this->controller->getParamNormalized(baseline.first);
+            if (std::isfinite(value) && value >= 0 && value <= 1) this->editor->recording().updateBaseline(baseline.first, value);
+        }
         this->stopNotes();
         if (this->processor->setProcessing(false) != kResultOk || this->component->setActive(false) != kResultOk) throw std::runtime_error("Cannot reset this plugin's sound. Stop playback and reopen the plugin.");
         this->active = false;
@@ -314,6 +342,8 @@ public:
         uint32_t componentSize = 0, controllerSize = 0;
         if (!(command >> componentSize >> controllerSize) || uint64_t(componentSize) + controllerSize > 64 * 1024 * 1024) throw std::runtime_error("Cannot read the plugin state. Select a complete state smaller than 64 MiB and try again.");
         this->flushEditorChanges();
+        this->editor->recording().finish();
+        this->editor->clearParameterGestures();
         this->automationBaseline.clear();
         ResizableMemoryIBStream componentState, controllerState;
         std::vector<uint8> bytes(componentSize); readBytes(bytes.data(), bytes.size()); componentState.write(bytes.data(), componentSize, nullptr); componentState.rewind();
@@ -321,6 +351,10 @@ public:
         if (this->controller) { componentState.rewind(); this->controller->setComponentState(&componentState); }
         bytes.resize(controllerSize); readBytes(bytes.data(), bytes.size()); controllerState.write(bytes.data(), controllerSize, nullptr); controllerState.rewind();
         if (controllerSize && this->controller && this->controller->setState(&controllerState) != kResultOk) throw std::runtime_error("The plugin rejected its controller settings. Install the matching plugin version and try again.");
+        if (this->controller) for (const auto& baseline : this->editor->recording().baselines()) {
+            const auto value = this->controller->getParamNormalized(baseline.first);
+            if (std::isfinite(value) && value >= 0 && value <= 1) this->editor->recording().updateBaseline(baseline.first, value);
+        }
         this->reset();
     }
 
@@ -364,7 +398,118 @@ public:
         std::cout << "EDITOR " << (this->editor->isOpen() ? 1 : 0) << ' ' << this->editor->revision() << '\n' << std::flush;
     }
 
+    void convertParameter(std::istringstream& command) {
+        uint64_t identifier = 0; std::string kind, extra, text; double requested = 0;
+        if (!(command >> identifier >> kind)) throw std::runtime_error("Cannot read this plugin value. Select a parameter and use a value such as 440 Hz.");
+        if (kind == "text") {
+            uint32_t length = 0;
+            if (!(command >> length) || length > 508 || command >> extra) throw std::runtime_error("Cannot read this plugin value. Use text of at most 127 characters, for example 440 Hz.");
+            text.resize(length); readBytes(text.data(), length);
+        } else if (!(command >> requested) || command >> extra) throw std::runtime_error("Cannot read this plugin value. Use a finite number, for example 440.");
+        std::ostringstream response; response.imbue(std::locale::classic()); response << std::setprecision(17);
+        try {
+            if (identifier > 0xffffffff || !this->controller) throw std::runtime_error("Cannot convert this plugin value. Select a parameter from a plugin with an edit controller and try again.");
+            const auto id = static_cast<ParamID>(identifier);
+            ParameterInfo info {}; bool found = false;
+            const int32 count = this->controller->getParameterCount();
+            if (count < 0 || count > 65536) throw std::runtime_error("Cannot read this plugin's parameter list. Update the plugin or select another one.");
+            for (int32 idx = 0; idx < count; idx++) if (this->controller->getParameterInfo(idx, info) == kResultOk && info.id == id) { found = true; break; }
+            if (!found) throw std::runtime_error("Cannot find plugin parameter \"" + std::to_string(id) + "\". Refresh the parameter list and select an existing parameter.");
+            ParamValue normalized = requested;
+            if (kind == "text") {
+                String128 input {};
+                if (text.empty() || text.find('\0') != std::string::npos || !StringConvert::convert(text, input) || StringConvert::convert(input) != text) throw std::runtime_error("Cannot read this plugin value. Use text of at most 127 characters, for example 440 Hz.");
+                if (this->controller->getParamValueByString(id, input, normalized) != kResultOk) throw std::runtime_error("This plugin cannot convert the text \"" + text + "\" for this parameter. Use its displayed value format, for example 440 Hz, or enter a normalized value from 0 to 1.");
+            } else if (kind == "plain") {
+                if (!std::isfinite(requested)) throw std::runtime_error("Cannot convert this plugin value. Use a finite plain value, for example 440.");
+                normalized = this->controller->plainParamToNormalized(id, requested);
+            } else if (kind != "normalized") throw std::runtime_error("Cannot convert this plugin value. Choose normalized, plain or text conversion and try again.");
+            if (!std::isfinite(normalized) || normalized < 0 || normalized > 1) throw std::runtime_error("This plugin cannot convert that value to its parameter scale. Use its displayed value format or a normalized value from 0 to 1, for example 0.5.");
+            String128 display {};
+            if (this->controller->getParamStringByValue(id, normalized, display) != kResultOk) throw std::runtime_error("This plugin cannot format this parameter value. Use normalized values from 0 to 1 or the plugin's native controls.");
+            display[127] = 0; info.units[127] = 0;
+            const auto plain = this->controller->normalizedParamToPlain(id, normalized);
+            response << "{\"id\":" << id << ",\"normalized\":" << normalized << ",\"plain\":";
+            if (std::isfinite(plain)) response << plain; else response << "null";
+            response << ",\"display\":" << jsonString(StringConvert::convert(display)) << ",\"units\":" << jsonString(StringConvert::convert(info.units)) << '}';
+        } catch (const std::exception& error) { response.str(""); response.clear(); response << "{\"error\":" << jsonString(error.what()) << '}'; }
+        const auto bytes = response.str();
+        std::cout << "PARAMETER_CONVERSION " << bytes.size() << '\n'; std::cout.write(bytes.data(), bytes.size()); std::cout.flush();
+    }
+
+    void configureRecording(std::istringstream& command) {
+        uint64_t generation = 0; uint32_t count = 0, readCount = 0; std::string mode, extra;
+        if (!(command >> generation >> mode >> count >> readCount) || count > 65536 || readCount > 65536 || command >> extra) throw std::runtime_error("Cannot read plugin recording settings. Reopen the plugin and try again.");
+        std::vector<uint32_t> ids(count), reads(readCount); readBytes(ids.data(), ids.size() * sizeof(uint32_t)); readBytes(reads.data(), reads.size() * sizeof(uint32_t));
+        const std::set<uint32_t> parameters(ids.begin(), ids.end()), readIds(reads.begin(), reads.end());
+        if (!generation || generation > 9007199254740991ULL || (mode != "read" && mode != "touch" && mode != "latch" && mode != "write") || parameters.size() != ids.size() || readIds.size() != reads.size() || !std::includes(parameters.begin(), parameters.end(), readIds.begin(), readIds.end())) throw ParameterRecordingError("Cannot arm plugin recording. Use Read, Touch, Latch or Write with distinct available parameters, then try again.");
+        const auto available = this->recordingParameterInfo();
+        for (const auto id : parameters) if (!available.count(id) || !(available.at(id).flags & ParameterInfo::kCanAutomate) || available.at(id).flags & (ParameterInfo::kIsReadOnly | ParameterInfo::kIsHidden)) throw ParameterRecordingError("Cannot record plugin parameter \"" + std::to_string(id) + "\". Refresh the parameter list and select an editable automatable parameter.");
+        this->flushEditorChanges();
+        std::map<uint32_t, double> baselines, readValues, resumeValues;
+        for (const auto id : parameters) {
+            const auto previous = this->automationBaseline.find(id);
+            const auto value = previous == this->automationBaseline.end() ? this->controller->getParamNormalized(id) : previous->second;
+            if (!std::isfinite(value) || value < 0 || value > 1) throw ParameterRecordingError("Cannot save this plugin parameter's starting value. Reopen the plugin and restart recording.");
+            baselines[id] = value;
+            if (readIds.count(id)) {
+                const auto current = this->controller->getParamNormalized(id);
+                if (!std::isfinite(current) || current < 0 || current > 1) throw ParameterRecordingError("Cannot read this plugin parameter's current value. Reopen the plugin and restart recording.");
+                readValues[id] = current;
+            }
+        }
+        if (mode == this->editor->recording().mode() && mode != "read") for (const auto& value : this->editor->recording().held()) if (parameters.count(value.first)) resumeValues.insert(value);
+        this->editor->recording().finish(true); this->drainRecording();
+        this->editor->clearParameterGestures();
+        this->editor->recording().configure(generation, mode, baselines, readValues, resumeValues);
+        if (mode != "read") for (const auto& baseline : baselines) this->automationBaseline.emplace(baseline.first, baseline.second);
+    }
+
+    void gestureParameters(std::istringstream& command) {
+        uint64_t generation = 0; uint32_t count = 0; std::string kind, extra;
+        if (!(command >> generation >> kind >> count) || count < 1 || count > 65536 || command >> extra) throw std::runtime_error("Cannot read these plugin controls. Reopen the plugin and try again.");
+        std::vector<std::pair<uint32_t, double>> values(count);
+        for (auto& value : values) { readBytes(&value.first, sizeof(value.first)); readBytes(&value.second, sizeof(value.second)); }
+        if (generation && generation != this->editor->recording().generation()) throw ParameterRecordingError("Plugin recording changed before this gesture was applied. Start the gesture again in the current recording mode.");
+        if (kind != "begin" && kind != "change" && kind != "end" && kind != "cancel") throw ParameterRecordingError("Cannot change these plugin controls. Use begin, change, end or cancel, then try again.");
+        const bool editing = kind == "begin" || kind == "change";
+        const auto available = editing ? this->recordingParameterInfo() : std::map<uint32_t, ParameterInfo> {}; std::set<uint32_t> ids;
+        for (const auto& value : values) if (!ids.insert(value.first).second || !std::isfinite(value.second) || value.second < 0 || value.second > 1 || editing && (!available.count(value.first) || available.at(value.first).flags & ParameterInfo::kIsReadOnly)) throw ParameterRecordingError("Cannot change plugin parameter \"" + std::to_string(value.first) + "\". Select a distinct editable parameter and a value from 0 to 1, for example 0.5.");
+        for (const auto& value : values) {
+            if (kind == "begin" || kind == "change") {
+                const auto baseline = this->automationBaseline.find(value.first);
+                if (baseline != this->automationBaseline.end()) this->editor->rememberGestureStart(value.first, baseline->second);
+            }
+            if (!this->editor->parameterGesture(kind, value.first, value.second)) throw ParameterRecordingError("The plugin rejected parameter \"" + std::to_string(value.first) + "\". Refresh its controls and try the gesture again.");
+        }
+        std::cout << "RECORDING_OK\n" << std::flush;
+    }
+
+    void drainRecording() {
+        const auto& recording = this->editor->recording();
+        std::ostringstream response; response.imbue(std::locale::classic()); response << std::setprecision(17) << "{\"generation\":" << recording.generation() << ",\"events\":[";
+        bool first = true;
+        for (const auto& event : recording.events()) {
+            if (!first) response << ','; first = false;
+            response << "{\"generation\":" << event.generation << ",\"sequence\":" << event.sequence << ",\"kind\":" << jsonString(event.kind) << ",\"id\":" << event.id << ",\"value\":" << event.value << ",\"samplePosition\":" << event.samplePosition << ",\"quarterPosition\":" << event.quarterPosition << '}';
+        }
+        response << "],\"error\":" << (recording.error().empty() ? "null" : jsonString(recording.error())) << '}';
+        const auto bytes = response.str();
+        std::cout << "RECORDING " << bytes.size() << '\n'; std::cout.write(bytes.data(), bytes.size()); std::cout.flush();
+        this->editor->recording().drained();
+    }
+
 private:
+    std::map<uint32_t, ParameterInfo> recordingParameterInfo() const {
+        std::map<uint32_t, ParameterInfo> result;
+        const int32 count = this->controller ? this->controller->getParameterCount() : 0;
+        if (count < 0 || count > 65536) throw ParameterRecordingError("Cannot read this plugin's controls for recording. Refresh its parameter list or select another plugin.");
+        for (int32 idx = 0; idx < count; idx++) {
+            ParameterInfo info {};
+            if (this->controller->getParameterInfo(idx, info) != kResultOk || !result.emplace(info.id, info).second) throw ParameterRecordingError("Cannot read distinct plugin controls for recording. Refresh its parameter list or select another plugin.");
+        }
+        return result;
+    }
     struct AudioInputBus { uint32_t index; int32 channels; std::string name; bool auxiliary; };
     void configureAudioBuses() {
         this->audioInputBuses.clear();
@@ -451,13 +596,15 @@ private:
     void retainManualAutomationValues() {
         for (int32 idx = 0; idx < this->parameters.getParameterCount(); idx++) {
             auto* queue = this->parameters.getParameterData(idx); int32 offset = 0; ParamValue value = 0;
-            if (queue && this->automationBaseline.count(queue->getParameterId()) && queue->getPointCount() && queue->getPoint(queue->getPointCount() - 1, offset, value) == kResultOk) this->automationBaseline[queue->getParameterId()] = value;
+            if (!queue || !queue->getPointCount() || queue->getPoint(queue->getPointCount() - 1, offset, value) != kResultOk || this->editor->recording().protectsManual(queue->getParameterId())) continue;
+            if (this->automationBaseline.count(queue->getParameterId())) this->automationBaseline[queue->getParameterId()] = value;
+            this->editor->recording().updateBaseline(queue->getParameterId(), value);
         }
     }
     void flushAutomationValues(const std::map<ParamID, ParamValue>& values) {
         if (values.empty()) return;
         ParameterChanges changes;
-        for (const auto& entry : values) { int32 queueIndex = 0, pointIndex = 0; changes.addParameterData(entry.first, queueIndex)->addPoint(0, entry.second, pointIndex); this->controller->setParamNormalized(entry.first, entry.second); }
+        for (const auto& entry : values) { int32 queueIndex = 0, pointIndex = 0; changes.addParameterData(entry.first, queueIndex)->addPoint(0, entry.second, pointIndex); this->editor->setControllerParameter(entry.first, entry.second); }
         ProcessData flush {}; flush.processMode = kRealtime; flush.symbolicSampleSize = kSample32; flush.inputParameterChanges = &changes;
         if (this->processor->process(flush) != kResultOk) throw std::runtime_error("Cannot separate automation from this plugin's saved settings. Keep the project open and reopen the plugin before saving again.");
         this->checkLatency();
@@ -507,6 +654,14 @@ bool processHostCommand(Plugin& plugin, const std::string& line) {
     else if (operation == "parameters") plugin.describeParameters();
     else if (operation == "pitch-capabilities") plugin.describePitch();
     else if (operation == "parameter") plugin.setParameter(command);
+    else if (operation == "parameter-conversion") plugin.convertParameter(command);
+    else if (operation == "recording-config" || operation == "recording-gesture" || operation == "recording-drain") {
+        try {
+            if (operation == "recording-config") plugin.configureRecording(command);
+            else if (operation == "recording-gesture") plugin.gestureParameters(command);
+            else plugin.drainRecording();
+        } catch (const ParameterRecordingError& error) { writeRecordingError(error.what()); }
+    }
     else if (operation == "close") return false;
     else throw std::runtime_error("Cannot read the audio command. Reopen the plugin and try again.");
     return true;
