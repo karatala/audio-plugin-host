@@ -3,6 +3,7 @@ import { encodeVst3State, decodeVst3State, type Vst3State } from "./vst3-state";
 import { Vst3ProcessError } from "./vst3-errors";
 import { parseVst3PitchCapabilities, parseVst3PitchCapabilitiesHeader, type Vst3PitchCapabilities } from "./vst3-pitch";
 import { parseVst3AudioInputBuses, parseVst3AudioInputBusesHeader, validateVst3AudioInputs, Vst3AudioInputError, type Vst3AudioInputBus } from "./vst3-buses";
+import { decodeVst3Parameters } from "./vst3-editor";
 
 export interface Vst3RemoteSessionInfo { endpoint: string; sessionId: string; latencySamples: number; tailSamples: number; pitchCapabilities: Vst3PitchCapabilities; audioInputBuses: Vst3AudioInputBus[]; retriesUsed?: number; }
 
@@ -37,14 +38,15 @@ export class Vst3RemoteSession {
   }
   async load(state: Vst3State) { await this.operation("PUT", encodeVst3State(state)); }
   async reset() { await this.operation("PATCH"); }
-  private async operation(method: string, bytes?: Uint8Array<ArrayBuffer>) {
+  async parameters() { return decodeVst3Parameters(await this.operation("GET", undefined, "parameters")); }
+  private async operation(method: string, bytes?: Uint8Array<ArrayBuffer>, operation?: "parameters") {
     if (this.closed) throw new Error("The plugin was closed. Reopen it before sending more audio.");
     if (this.pending) throw new Error("The previous plugin audio block is still pending. Wait for its response before sending the next block.");
     const controller = new AbortController();
     this.pending = controller;
     const timeout = setTimeout(() => controller.abort(new Vst3ProcessError("The VST3 plugin did not respond within 30 seconds. Reopen it or select another plugin.")), 30000);
     try {
-      const response = await this.request(this.info.endpoint, { method, headers: { Authorization: `Bearer ${this.info.sessionId}`, "Content-Type": "application/octet-stream" }, body: bytes, signal: controller.signal, cache: "no-store" });
+      const response = await this.request(this.info.endpoint, { method, headers: { Authorization: `Bearer ${this.info.sessionId}`, "Content-Type": "application/octet-stream", ...operation ? { "X-VST3-Operation": operation } : {} }, body: bytes, signal: controller.signal, cache: "no-store" });
       if (!response.ok) {
         if (response.status === 422 && response.headers.get("Content-Type")?.includes("application/json")) { const detail: unknown = await response.json(); if (detail && typeof detail === "object" && "invalidInputs" in detail && detail.invalidInputs === true && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) throw new Vst3AudioInputError(detail.error); }
         if (response.status === 502 && response.headers.get("Content-Type")?.includes("application/json")) { const detail: unknown = await response.json(); if (detail && typeof detail === "object" && "error" in detail && typeof detail.error === "string" && detail.error.length <= 1024) throw "retryable" in detail && detail.retryable === true ? new Vst3ProcessError(detail.error) : new Error(detail.error); }

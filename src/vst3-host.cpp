@@ -74,7 +74,7 @@ void readBytes(void* output, size_t size) {
 
 class Plugin {
 public:
-    Plugin(const std::string& path, const std::string& classId, double sampleRate) : sampleRate(sampleRate) {
+    Plugin(const std::string& path, const std::string& classId, double sampleRate, bool protectAutomationState = false) : sampleRate(sampleRate), protectAutomationState(protectAutomationState) {
         std::string error;
         this->module = VST3::Hosting::Module::create(path, error);
         if (!this->module) throw std::runtime_error("Cannot load the VST3 plugin. Use a complete plugin for this operating system and processor, then scan again.");
@@ -157,6 +157,7 @@ public:
         this->parameters.clearQueue();
         this->outputParameters.clearQueue();
         this->editor->feed(this->parameters);
+        this->retainManualAutomationValues();
         std::vector<Event> inputEvents;
         inputEvents.reserve(noteCount + controlCount);
         for (uint32_t idx = 0; idx < noteCount; idx++) {
@@ -173,8 +174,22 @@ public:
         for (uint32_t idx = 0; idx < parameterCount; idx++) {
             uint32_t fields[2]; double value = 0;
             readBytes(fields, sizeof(fields)); readBytes(&value, sizeof(value));
-            if (fields[1] >= frames || !std::isfinite(value) || value < 0 || value > 1) throw std::runtime_error("Cannot read a plugin parameter. Use a value from 0 to 1, for example 0.5, and try again.");
+            if (fields[1] >= frames || !std::isfinite(value) || (value != -1 && (value < 0 || value > 1))) throw std::runtime_error("Cannot read a plugin parameter. Use a value from 0 to 1, for example 0.5, or the saved-value restore command, and try again.");
             int32 queueIndex = 0, pointIndex = 0;
+            if (value == -1) {
+                if (!this->controller) continue;
+                const int32 count = this->controller->getParameterCount();
+                if (count < 0 || count > 65536) continue;
+                bool supported = false;
+                for (int32 idx = 0; idx < count; idx++) {
+                    ParameterInfo info {};
+                    if (this->controller->getParameterInfo(idx, info) == kResultOk && info.id == fields[0]) { supported = (info.flags & ParameterInfo::kCanAutomate) && !(info.flags & (ParameterInfo::kIsReadOnly | ParameterInfo::kIsHidden)); break; }
+                }
+                if (!supported) continue;
+                const auto saved = this->automationBaseline.find(fields[0]);
+                value = saved == this->automationBaseline.end() ? this->controller->getParamNormalized(fields[0]) : saved->second;
+                if (!std::isfinite(value) || value < 0 || value > 1) continue;
+            } else if (this->protectAutomationState && this->controller && !this->automationBaseline.count(fields[0])) this->automationBaseline[fields[0]] = this->controller->getParamNormalized(fields[0]);
             this->parameters.addParameterData(fields[0], queueIndex)->addPoint(fields[1], value, pointIndex);
             if (this->controller) this->controller->setParamNormalized(fields[0], value);
         }
@@ -254,9 +269,15 @@ public:
 
     void save() {
         this->flushEditorChanges();
+        std::map<ParamID, ParamValue> current;
+        for (const auto& entry : this->automationBaseline) current[entry.first] = this->controller->getParamNormalized(entry.first);
+        this->flushAutomationValues(this->automationBaseline);
         ResizableMemoryIBStream componentState, controllerState;
-        if (this->component->getState(&componentState) != kResultOk) throw std::runtime_error("The plugin could not save its state. Keep the project open and try again.");
-        if (this->controller) this->controller->getState(&controllerState);
+        try {
+            if (this->component->getState(&componentState) != kResultOk) throw std::runtime_error("The plugin could not save its state. Keep the project open and try again.");
+            if (this->controller) this->controller->getState(&controllerState);
+        } catch (...) { this->flushAutomationValues(current); throw; }
+        this->flushAutomationValues(current);
         const auto componentBytes = componentState.take(); const auto controllerBytes = controllerState.take();
         std::cout << "STATE " << componentBytes.size() << ' ' << controllerBytes.size() << '\n';
         std::cout.write(reinterpret_cast<const char*>(componentBytes.data()), componentBytes.size());
@@ -265,6 +286,7 @@ public:
 
     void reset() {
         this->flushEditorChanges();
+        this->flushAutomationValues(this->automationBaseline); this->automationBaseline.clear();
         this->stopNotes();
         if (this->processor->setProcessing(false) != kResultOk || this->component->setActive(false) != kResultOk) throw std::runtime_error("Cannot reset this plugin's sound. Stop playback and reopen the plugin.");
         this->active = false;
@@ -292,6 +314,7 @@ public:
         uint32_t componentSize = 0, controllerSize = 0;
         if (!(command >> componentSize >> controllerSize) || uint64_t(componentSize) + controllerSize > 64 * 1024 * 1024) throw std::runtime_error("Cannot read the plugin state. Select a complete state smaller than 64 MiB and try again.");
         this->flushEditorChanges();
+        this->automationBaseline.clear();
         ResizableMemoryIBStream componentState, controllerState;
         std::vector<uint8> bytes(componentSize); readBytes(bytes.data(), bytes.size()); componentState.write(bytes.data(), componentSize, nullptr); componentState.rewind();
         if (this->component->setState(&componentState) != kResultOk) throw std::runtime_error("The plugin rejected its saved state. Install the matching plugin version and try again.");
@@ -310,13 +333,15 @@ public:
     }
 
     void describeParameters() {
+        this->flushEditorChanges();
         std::ostringstream description; description.imbue(std::locale::classic()); description << std::setprecision(17) << '[';
         const int32 count = this->controller ? this->controller->getParameterCount() : 0;
         if (count < 0 || count > 65536) throw std::runtime_error("Cannot read the plugin parameters. Update the plugin or select another one.");
         for (int32 idx = 0; idx < count; idx++) {
             ParameterInfo info {}; String128 label {};
             if (this->controller->getParameterInfo(idx, info) != kResultOk) throw std::runtime_error("Cannot read the plugin parameters. Update the plugin or select another one.");
-            const auto value = this->controller->getParamNormalized(info.id);
+            const auto saved = this->automationBaseline.find(info.id);
+            const auto value = saved == this->automationBaseline.end() ? this->controller->getParamNormalized(info.id) : saved->second;
             if (!std::isfinite(value) || value < 0 || value > 1 || !std::isfinite(info.defaultNormalizedValue) || info.defaultNormalizedValue < 0 || info.defaultNormalizedValue > 1 || info.stepCount < 0) throw std::runtime_error("The plugin returned an invalid parameter. Update the plugin or select another one.");
             this->controller->getParamStringByValue(info.id, value, label);
             info.title[127] = 0; info.units[127] = 0; label[127] = 0;
@@ -418,9 +443,24 @@ private:
     void flushEditorChanges() {
         if (!this->editor->hasPendingChanges()) return;
         this->parameters.clearQueue(); this->outputParameters.clearQueue(); this->editor->feed(this->parameters);
+        this->retainManualAutomationValues();
         ProcessData flush {}; flush.processMode = kRealtime; flush.symbolicSampleSize = kSample32; flush.inputParameterChanges = &this->parameters; flush.outputParameterChanges = &this->outputParameters;
         if (this->processor->process(flush) != kResultOk) throw std::runtime_error("The plugin could not apply its edited settings. Keep the project open, reopen the plugin and try again.");
         this->editor->update(this->outputParameters);
+    }
+    void retainManualAutomationValues() {
+        for (int32 idx = 0; idx < this->parameters.getParameterCount(); idx++) {
+            auto* queue = this->parameters.getParameterData(idx); int32 offset = 0; ParamValue value = 0;
+            if (queue && this->automationBaseline.count(queue->getParameterId()) && queue->getPointCount() && queue->getPoint(queue->getPointCount() - 1, offset, value) == kResultOk) this->automationBaseline[queue->getParameterId()] = value;
+        }
+    }
+    void flushAutomationValues(const std::map<ParamID, ParamValue>& values) {
+        if (values.empty()) return;
+        ParameterChanges changes;
+        for (const auto& entry : values) { int32 queueIndex = 0, pointIndex = 0; changes.addParameterData(entry.first, queueIndex)->addPoint(0, entry.second, pointIndex); this->controller->setParamNormalized(entry.first, entry.second); }
+        ProcessData flush {}; flush.processMode = kRealtime; flush.symbolicSampleSize = kSample32; flush.inputParameterChanges = &changes;
+        if (this->processor->process(flush) != kResultOk) throw std::runtime_error("Cannot separate automation from this plugin's saved settings. Keep the project open and reopen the plugin before saving again.");
+        this->checkLatency();
     }
     void checkLatency() const { if (this->processor->getLatencySamples() != this->reportedLatency) throw std::runtime_error("The VST3 plugin changed its audio delay. Stop playback and reopen the instrument, then try again."); }
     uint32 reportedLatency = 0;
@@ -445,6 +485,8 @@ private:
     bool hasPlayedNotes = false;
     double sampleRate;
     bool active = false;
+    bool protectAutomationState = false;
+    std::map<ParamID, ParamValue> automationBaseline;
 };
 
 bool processHostCommand(Plugin& plugin, const std::string& line) {
@@ -488,10 +530,10 @@ int run(const std::vector<std::string>& arguments) {
         }
         std::cout << "]\n"; return 0;
     }
-    if (arguments.size() != 4 || arguments[0] != "--process") throw std::runtime_error("Choose --scan with a VST3 path, or --process with a VST3 path, class ID and sample rate, for example 48000.");
+    if ((arguments.size() != 4 && (arguments.size() != 5 || arguments[4] != "--protect-automation-state")) || arguments[0] != "--process") throw std::runtime_error("Choose --scan with a VST3 path, or --process with a VST3 path, class ID and sample rate, for example 48000.");
     const double sampleRate = std::stod(arguments[3]);
     if (!std::isfinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) throw std::runtime_error("Cannot use this sample rate. Select a rate from 8000 to 192000 Hz, for example 48000.");
-    Plugin plugin(arguments[1], arguments[2], sampleRate);
+    Plugin plugin(arguments[1], arguments[2], sampleRate, arguments.size() == 5);
 #if defined(__APPLE__)
     runMacHostCommands([&plugin](const std::string& line) { return processHostCommand(plugin, line); });
 #else

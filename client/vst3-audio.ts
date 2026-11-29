@@ -1,5 +1,5 @@
 export interface Vst3NoteEvent { on: boolean; offset: number; channel: number; pitch: number; noteId: number; velocity: number; tuning?: number; }
-export interface Vst3ParameterEvent { id: number; offset: number; value: number; }
+export interface Vst3ParameterEvent { id: number; offset: number; value: number; restore?: true; }
 export interface Vst3ControlEvent { kind: "midi" | "volume" | "tuning" | "pitch"; offset: number; channel: number; target: number; value: number; }
 export interface Vst3AudioBlock { samples: Float32Array; samplePosition: number; quarterPosition: number; tempo: number; playing: boolean; notes?: Vst3NoteEvent[]; parameters?: Vst3ParameterEvent[]; controls?: Vst3ControlEvent[]; inputs?: Vst3AudioInput[]; }
 export const vst3MaxRenderBytes = 256 + 4096 * 8 + vst3MaxAuxiliaryInputs * (4 + 4096 * 8) + 4096 * 28 + 4096 * 16 + 4096 * 24;
@@ -22,6 +22,7 @@ function validateBlock(block: Vst3AudioBlock) {
   if (!Number.isInteger(frames) || frames < 1 || frames > 4096 || !Number.isSafeInteger(block.samplePosition) || block.samplePosition < 0 || !Number.isFinite(block.quarterPosition) || !Number.isFinite(block.tempo) || block.tempo <= 0 || typeof block.playing !== "boolean" || notes.length > 4096 || parameters.length > 4096 || block.samples.some(value => !Number.isFinite(value))) throw new Error("Cannot send this audio block. Use 1 to 4096 stereo frames and a positive tempo, for example 120 BPM.");
   if (notes.some(note => typeof note.on !== "boolean" || !Number.isInteger(note.offset) || note.offset < 0 || note.offset >= frames || !Number.isInteger(note.channel) || note.channel < 0 || note.channel > 15 || !Number.isInteger(note.pitch) || note.pitch < 0 || note.pitch > 127 || !Number.isInteger(note.noteId) || note.noteId < 0 || note.noteId > 0x7fffffff || !Number.isFinite(note.velocity) || note.velocity < 0 || note.velocity > 1) || parameters.some(parameter => !Number.isInteger(parameter.id) || parameter.id < 0 || parameter.id > 0xffffffff || !Number.isInteger(parameter.offset) || parameter.offset < 0 || parameter.offset >= frames || !Number.isFinite(parameter.value) || parameter.value < 0 || parameter.value > 1)) throw new Error("Cannot send plugin notes or parameters. Use valid MIDI notes and normalized values from 0 to 1, for example 0.5.");
   if (notes.some(note => !Number.isFinite(note.tuning ?? 0) || Math.abs(note.tuning ?? 0) > 12000)) throw new Error("Cannot send plugin tuning. Use a cent value from -12000 to 12000, for example 25.");
+  if (parameters.some(parameter => parameter.restore !== undefined && (parameter.restore !== true || parameter.value !== 0))) throw new Error("Cannot restore this plugin parameter. Omit restore for an ordinary value, or use restore: true with value: 0, then try again.");
   if (controls.length > 4096 || controls.some(control => !["midi", "volume", "tuning", "pitch"].includes(control.kind) || !Number.isInteger(control.offset) || control.offset < 0 || control.offset >= frames || !Number.isInteger(control.channel) || control.channel < 0 || control.channel > 15 || !Number.isInteger(control.target) || control.target < 0 || control.target > (control.kind === "midi" ? 129 : control.kind === "pitch" ? 12000 : 0x7fffffff) || !Number.isFinite(control.value) || control.value < 0 || control.value > 1)) throw new Error("Cannot send plugin expression. Use MIDI controllers 0 to 129, pitch ranges from 0 to 12000 cents and expression values from 0 to 1, for example 0.5.");
   validateVst3AudioInputs(inputs, frames);
   return { frames, notes, parameters, controls, inputs };
@@ -63,7 +64,7 @@ export function encodeVst3Render(block: Vst3AudioBlock) {
     view.setFloat32(position, note.velocity, true); position += 4;
     view.setFloat32(position, note.tuning ?? 0, true); position += 4;
   }
-  for (const parameter of [...parameters].sort((left, right) => left.offset - right.offset)) { view.setUint32(position, parameter.id, true); view.setUint32(position + 4, parameter.offset, true); view.setFloat64(position + 8, parameter.value, true); position += 16; }
+  for (const parameter of [...parameters].sort((left, right) => left.offset - right.offset)) { view.setUint32(position, parameter.id, true); view.setUint32(position + 4, parameter.offset, true); view.setFloat64(position + 8, parameter.restore ? -1 : parameter.value, true); position += 16; }
   for (const control of [...controls].sort((left, right) => left.offset - right.offset)) {
     for (const value of [["midi", "volume", "tuning", "pitch"].indexOf(control.kind), control.offset, control.channel, control.target]) { view.setUint32(position, value, true); position += 4; }
     view.setFloat64(position, control.value, true); position += 8;
@@ -94,7 +95,7 @@ export function decodeVst3Render(bytes: Uint8Array): Vst3AudioBlock {
     const tuning = view.getFloat32(position + 24, true);
     notes.push({ on: on === 1, offset: view.getUint32(position + 4, true), channel: view.getUint32(position + 8, true), pitch: view.getUint32(position + 12, true), noteId: view.getUint32(position + 16, true), velocity: view.getFloat32(position + 20, true), ...(tuning !== 0 ? { tuning } : {}) }); position += 28;
   }
-  for (let idx = 0; idx < parameterCount; idx++) { parameters.push({ id: view.getUint32(position, true), offset: view.getUint32(position + 4, true), value: view.getFloat64(position + 8, true) }); position += 16; }
+  for (let idx = 0; idx < parameterCount; idx++) { const value = view.getFloat64(position + 8, true); parameters.push({ id: view.getUint32(position, true), offset: view.getUint32(position + 4, true), value: value === -1 ? 0 : value, ...(value === -1 ? { restore: true as const } : {}) }); position += 16; }
   for (let idx = 0; idx < controlCount; idx++) { controls.push({ kind: (["midi", "volume", "tuning", "pitch"] as const)[view.getUint32(position, true)], offset: view.getUint32(position + 4, true), channel: view.getUint32(position + 8, true), target: view.getUint32(position + 12, true), value: view.getFloat64(position + 16, true) }); position += 24; }
   const block = { samples, samplePosition, tempo, quarterPosition, playing: playing === 1, notes, parameters, controls, ...(inputs.length ? { inputs } : {}) };
   validateBlock(block);

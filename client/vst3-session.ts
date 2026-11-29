@@ -26,9 +26,9 @@ export class Vst3Session {
   get latencySamples() { return this.currentLatency; }
   get tailSamples() { return this.currentTail; }
   get audioInputBuses() { return this.currentAudioInputBuses.map(bus => ({ ...bus })); }
-  constructor(host: string, path: string, classId: string, sampleRate: number) {
+  constructor(host: string, path: string, classId: string, sampleRate: number, protectAutomationState = false) {
     if (!/^[a-f0-9]{32}$/i.test(classId) || !Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) throw new Error("Cannot start the plugin. Select an existing VST3 class and a sample rate such as 48000 Hz.");
-    this.child = spawn(host, ["--process", path, classId, String(sampleRate)], { stdio: "pipe", windowsHide: true });
+    this.child = spawn(host, ["--process", path, classId, String(sampleRate), ...protectAutomationState ? ["--protect-automation-state"] : []], { stdio: "pipe", windowsHide: true });
     this.child.stdout.on("data", (data: Buffer) => {
       if (this.buffer.length + data.length > 64 * 1024 * 1024 + 1024) { this.fail(new Error("The plugin returned too much data. Reopen it or select another plugin.")); return; }
       this.buffer = Buffer.concat([this.buffer, data]); this.wake?.();

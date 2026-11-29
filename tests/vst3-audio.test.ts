@@ -9,6 +9,19 @@ const block = (): Vst3AudioBlock => ({ samples: Float32Array.of(-0.5, 0.5, -0, 1
 const info = { endpoint: "/audio", sessionId: "1".repeat(64), latencySamples: 23, tailSamples: 0, pitchCapabilities: { noteTuning: true, channelPitch: false }, audioInputBuses: [] };
 const inputBuses = (): Vst3AudioInputBus[] => [{ index: 0, name: "Main", channels: 2, kind: "main" }, { index: 3, name: "Внешний вход", channels: 1, kind: "aux" }, { index: 7, name: "Stereo detector", channels: 2, kind: "aux" }];
 
+test("remote parameter metadata uses the same serialized capability without replacing preset state", async () => {
+  const parameters = [{ id: 7, title: "Filter", units: "Hz", stepCount: 0, defaultValue: 0.5, value: 0.25, display: "1200", flags: 1 }], state = { component: Uint8Array.of(3), controller: Uint8Array.of(8) };
+  const methods: string[] = [];
+  const session = new Vst3RemoteSession(info, (async (_input, options) => {
+    const headers = new Headers(options?.headers); expect(headers.get("Authorization")).toBe(`Bearer ${info.sessionId}`); methods.push(`${options?.method}:${headers.get("X-VST3-Operation") ?? "state"}`);
+    if (options?.method === "DELETE") return new Response(null, { status: 204 });
+    return headers.get("X-VST3-Operation") === "parameters" ? Response.json(parameters) : new Response(encodeVst3State(state));
+  }) as typeof fetch);
+  try { expect(await session.parameters()).toEqual(parameters); expect(await session.save()).toEqual(state); }
+  finally { await session.close(); }
+  expect(methods).toEqual(["GET:parameters", "GET:state", "DELETE:state"]);
+});
+
 test("auxiliary framing keeps each stereo buffer separate from main audio and note/control records", () => {
   const source: Vst3AudioBlock = { ...block(), inputs: [{ busIndex: 7, samples: Float32Array.of(0, -0, 1, -1, 0.25, 0.5, -0.75, 0.125) }, { busIndex: 3, samples: Float32Array.of(0.125, -0.25, 0.5, 0.75, 1, -1, -0, 0) }], controls: [{ kind: "midi", offset: 3, channel: 0, target: 1, value: 0.5 }] };
   const original = structuredClone(source), bytes = encodeVst3Render(source), padded = new Uint8Array(bytes.length + 5); padded.set(bytes, 2);
@@ -129,6 +142,30 @@ test("portable VST3 framing preserves stereo, transport and stable event offsets
   expect(source.notes![0].offset).toBe(3);
   expect(Object.is(decoded.samples[2], -0)).toBe(true);
   expect(decodeVst3Samples(encodeVst3Samples(source.samples), source.samples.length)).toEqual(source.samples);
+});
+
+test("parameter restore uses the existing float64 record with an exact -1 sentinel and stable offsets", () => {
+  const source: Vst3AudioBlock = { ...block(), notes: [], parameters: [{ id: 17, offset: 2, value: 0.75 }, { id: 0xffffffff, offset: 0, value: 0, restore: true }, { id: 9, offset: 2, value: -0 }] }, original = structuredClone(source), bytes = encodeVst3Render(source);
+  const first = bytes.indexOf(10) + 1 + source.samples.byteLength, view = new DataView(bytes.buffer);
+  expect(view.getUint32(first, true)).toBe(0xffffffff); expect(view.getFloat64(first + 8, true)).toBe(-1); expect(view.getFloat64(first + 24, true)).toBe(0.75); expect(Object.is(view.getFloat64(first + 40, true), -0)).toBe(true);
+  expect(bytes.length).toBe(first + 3 * 16);
+  const padded = new Uint8Array(bytes.length + 5); padded.set(bytes, 3);
+  const decoded = decodeVst3Render(padded.subarray(3, bytes.length + 3)); expect(decoded.parameters).toEqual([source.parameters![1], source.parameters![0], source.parameters![2]]); expect(source).toEqual(original);
+});
+
+test("parameter restore rejects noncanonical API flags and all other out-of-range wire values", () => {
+  for (const parameter of [{ id: 17, offset: 0, value: -1 }, { id: 17, offset: 0, value: 0, restore: false }, { id: 17, offset: 0, value: 0, restore: null }, { id: 17, offset: 0, value: 0.5, restore: true }]) expect(() => encodeVst3Render({ ...block(), parameters: [parameter as never] })).toThrow();
+  const source = { ...block(), notes: [], parameters: [{ id: 17, offset: 0, value: 0 }] }, encoded = encodeVst3Render(source), position = encoded.indexOf(10) + 1 + source.samples.byteLength + 8;
+  for (const value of [-2, -0.5, 1.1, NaN, Infinity]) { const bytes = encoded.slice(); new DataView(bytes.buffer).setFloat64(position, value, true); expect(() => decodeVst3Render(bytes)).toThrow("normalized values"); }
+});
+
+test("a corrected restore request reuses the remote capability after local validation rejection", async () => {
+  const requests: Vst3AudioBlock[] = []; let closed = false;
+  const session = new Vst3RemoteSession(info, (async (_input, options) => { if (options?.method === "DELETE") { closed = true; return new Response(null, { status: 204 }); } const request = decodeVst3Render(options!.body as Uint8Array); requests.push(request); return new Response(encodeVst3Samples(request.samples)); }) as typeof fetch);
+  try {
+    await expect(session.render({ ...block(), parameters: [{ id: 17, offset: 0, value: 1, restore: true }] })).rejects.toThrow("restore: true with value: 0"); expect(requests).toEqual([]); expect(closed).toBe(false);
+    const valid: Vst3AudioBlock = { ...block(), parameters: [{ id: 17, offset: 3, value: 0, restore: true }] }; expect(await session.render(valid)).toEqual(valid.samples); expect(requests[0].parameters).toEqual(valid.parameters); expect(closed).toBe(false);
+  } finally { await session.close(); }
 });
 
 test("portable expression framing preserves tuning, CC and note identity and rejects invalid values", () => {

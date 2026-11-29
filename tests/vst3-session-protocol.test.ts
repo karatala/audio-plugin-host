@@ -54,6 +54,17 @@ test("pipe session sends indexed auxiliary PCM once and retains the live process
   } finally { fixture.dispose(); }
 });
 
+test("pipe parameter restore retains the same process and original sample offset after corrected validation", async () => {
+  const fixture = pipeFixture();
+  try {
+    fixture.stdout.write(fixture.status("READY", [])); await fixture.session.ready;
+    const block = { samples: Float32Array.of(0.25, -0.25, 0.5, -0.5), samplePosition: 128, quarterPosition: 1, tempo: 120, playing: true, parameters: [{ id: 17, offset: 1, value: 0, restore: true as const }] };
+    await expect(fixture.session.render({ ...block, parameters: [{ ...block.parameters[0], value: 0.25 }] })).rejects.toThrow("restore: true with value: 0"); expect(fixture.writes).toEqual([]); expect(fixture.kills).toBe(0);
+    const rendering = fixture.session.render(block); await fixture.waitWrites(1); expect(decodeVst3Render(fixture.writes[0]).parameters).toEqual(block.parameters);
+    fixture.stdout.write("AUDIO 16\n"); fixture.stdout.write(encodeVst3Samples(block.samples)); expect(await rendering).toEqual(block.samples); expect(fixture.kills).toBe(0);
+  } finally { fixture.dispose(); }
+});
+
 test("pipe session rejects missing, oversized and malformed bus descriptions before readiness", async () => {
   for (const response of ["READY 0 0\n", "READY 0 0 65537\n", "READY 0 0 2\n{}", "READY 0 0 2\n" + String.fromCharCode(255, 255)]) {
     const fixture = pipeFixture();
