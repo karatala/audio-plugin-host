@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { probeVst3Plugin } from "../client/vst3-probe";
 import { Vst3Session } from "../client/vst3-session";
 import { Vst3ProcessError } from "../client/vst3-errors";
+import { vst3AuxiliaryOutputs } from "../client/vst3-audio";
 
 const host = resolve(import.meta.dir, "../tmp/native/Release/audio-plugin-host.exe");
 const plugin = resolve(import.meta.dir, "../tmp/native/Release/audio-plugin-host-fixture.vst3");
@@ -14,6 +15,7 @@ const effectId = "52414348414E41544553544546464543";
 const midiInstrumentId = "ABCDEF019182FAEB596D636B73796E6A";
 const noteIdInstrumentId = "52414348414E41544553544E4F544549";
 const discreteInstrumentId = "56535456697461766974616C00000000";
+const multiOutputInstrumentId = "52414348414E4154455354554C544F55";
 const block = (samples: Float32Array) => ({ samples, samplePosition: 0, quarterPosition: 0, tempo: 120, playing: true });
 
 nativeTest("native repeated notes release the previous attack before the next same-key attack at the exact sample", async () => {
@@ -153,7 +155,7 @@ nativeTest("native VST3 renders semitone bends through a verified nonlinear MIDI
 
 nativeTest("native VST3 host discovers instrument and effect classes without starting audio", async () => {
   const classes = await probeVst3Plugin(host, plugin);
-    expect(classes.map(entry => entry.id)).toEqual([instrumentId, effectId, midiInstrumentId, discreteInstrumentId, noteIdInstrumentId]);
+    expect(classes.map(entry => entry.id)).toEqual([instrumentId, effectId, midiInstrumentId, discreteInstrumentId, noteIdInstrumentId, multiOutputInstrumentId]);
   expect(classes[0].category).toContain("Instrument");
 });
 
@@ -374,5 +376,23 @@ nativeTest("native reset sends retained note releases before a new same-key atta
     expect(await session.render(block(new Float32Array(256)))).toEqual(await reference.render(block(new Float32Array(256))));
     await session.reset();
     expect(await session.render(block(new Float32Array(256)))).toEqual(new Float32Array(256));
+  } finally { session.dispose(); reference.dispose(); }
+});
+
+nativeTest("native additional instrument outputs are reported and returned in report order after the main output", async () => {
+  const session = new Vst3Session(host, plugin, multiOutputInstrumentId, 48000), reference = new Vst3Session(host, plugin, instrumentId, 48000);
+  try {
+    await Promise.all([session.ready, reference.ready]);
+    expect(session.audioInputBuses.filter(bus => bus.kind === "output")).toEqual([{ index: 1, name: "Snare", channels: 2, kind: "output" }, { index: 2, name: "Kick", channels: 1, kind: "output" }]);
+    expect(reference.audioInputBuses.some(bus => bus.kind === "output")).toBe(false);
+    const notes = [{ on: true, offset: 0, channel: 0, pitch: 69, noteId: 1, velocity: 1 }];
+    const expected = await reference.render({ ...block(new Float32Array(256)), notes });
+    const actual = await session.render({ ...block(new Float32Array(256)), notes });
+    expect(actual).toEqual(expected);
+    expect(expected.some(value => value !== 0)).toBe(true);
+    expect(vst3AuxiliaryOutputs(actual)).toEqual([{ busIndex: 1, samples: Float32Array.from(expected, value => value * 2) }, { busIndex: 2, samples: Float32Array.from(expected, value => value * 0.5) }]);
+    await session.reset();
+    expect(session.audioInputBuses.filter(bus => bus.kind === "output").map(bus => bus.index)).toEqual([1, 2]);
+    expect(vst3AuxiliaryOutputs(await session.render(block(new Float32Array(128)))).map(output => output.busIndex)).toEqual([1, 2]);
   } finally { session.dispose(); reference.dispose(); }
 });

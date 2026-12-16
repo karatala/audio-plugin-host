@@ -29,6 +29,7 @@ const FUID midiControllerId(0x52414348, 0x414E4154, 0x4553544D, 0x49444943);
 const FUID discreteInstrumentId(0x56535456, 0x69746176, 0x6974616C, 0x00000000);
 const FUID discreteControllerId(0x52414348, 0x414E4154, 0x45535444, 0x49534352);
 const FUID noteIdInstrumentId(0x52414348, 0x414E4154, 0x4553544E, 0x4F544549);
+const FUID multiOutputInstrumentId(0x52414348, 0x414E4154, 0x45535455, 0x4C544F55);
 
 #if defined(_WIN32)
 class FixtureView final : public CPluginView {
@@ -134,12 +135,16 @@ public:
     static FUnknown* createMidi(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true, false, true)); }
     static FUnknown* createDiscrete(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true, true, true)); }
     static FUnknown* createNoteIds(void*) { return static_cast<IAudioProcessor*>(new Fixture(true, true)); }
+    // The multi-output instrument adds a stereo output (twice the main signal) and a mono output (half of it).
+    static FUnknown* createMultiOutput(void*) { auto* fixture = new Fixture(true); fixture->multiOutput = true; return static_cast<IAudioProcessor*>(fixture); }
     tresult PLUGIN_API initialize(FUnknown* context) override {
         const auto result = AudioEffect::initialize(context);
         if (result != kResultOk) return result;
         if (this->instrument) this->addEventInput(STR16("Notes"), 1);
         else this->addAudioInput(STR16("Input"), SpeakerArr::kStereo);
-        this->addAudioOutput(STR16("Output"), SpeakerArr::kStereo); return kResultOk;
+        this->addAudioOutput(STR16("Output"), SpeakerArr::kStereo);
+        if (this->multiOutput) { this->addAudioOutput(STR16("Snare"), SpeakerArr::kStereo, kAux, 0); this->addAudioOutput(STR16("Kick"), SpeakerArr::kMono, kAux, 0); }
+        return kResultOk;
     }
     tresult PLUGIN_API canProcessSampleSize(int32 size) override { return size == kSample32 ? kResultTrue : kResultFalse; }
     tresult PLUGIN_API setProcessing(TBool) override { return kResultOk; }
@@ -185,9 +190,14 @@ public:
                 this->delayLine.push_back(static_cast<float>(this->instrument ? sample : data.inputs[0].channelBuffers32[channel][frame] * this->gain));
                 data.outputs[0].channelBuffers32[channel][frame] = this->delayLine.front(); this->delayLine.pop_front();
             }
+            if (this->multiOutput && data.numOutputs > 2 && data.outputs[1].channelBuffers32 && data.outputs[2].channelBuffers32) {
+                for (int32 channel = 0; channel < 2; channel++) data.outputs[1].channelBuffers32[channel][frame] = static_cast<float>(sample) * 2.0f;
+                data.outputs[2].channelBuffers32[0][frame] = static_cast<float>(sample) * 0.5f;
+            }
         }
         if (this->deferredStateClear) { this->voices.clear(); this->deferredStateClear = false; }
-        data.outputs[0].silenceFlags = 0; return kResultOk;
+        for (int32 bus = 0; bus < data.numOutputs; bus++) data.outputs[bus].silenceFlags = 0;
+        return kResultOk;
     }
 private:
     void applyParameters(ProcessData& data, int32 frame) {
@@ -209,6 +219,7 @@ private:
     std::deque<float> delayLine;
     bool instrument;
     bool keyBasedRelease;
+    bool multiOutput = false;
     float gain = 0.25f;
     double bend = 0;
     double bendRange = 2;
@@ -224,6 +235,7 @@ DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::effectId), Steinberg::PClassIn
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::midiInstrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test MIDI Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createMidi)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::discreteInstrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test Discrete Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createDiscrete)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::noteIdInstrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test Note ID Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createNoteIds)
+DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::multiOutputInstrumentId), Steinberg::PClassInfo::kManyInstances, kVstAudioEffectClass, "Rachana Test Multi-Output Instrument", 0, "Instrument|Synth", "1.0.0", kVstVersionString, RachanaAudioTest::Fixture::createMultiOutput)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::controllerId), Steinberg::PClassInfo::kManyInstances, kVstComponentControllerClass, "Rachana Test Controller", 0, "", "1.0.0", kVstVersionString, RachanaAudioTest::FixtureController::create)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::midiControllerId), Steinberg::PClassInfo::kManyInstances, kVstComponentControllerClass, "Rachana Test MIDI Controller", 0, "", "1.0.0", kVstVersionString, RachanaAudioTest::FixtureController::createMidi)
 DEF_CLASS2(INLINE_UID_FROM_FUID(RachanaAudioTest::discreteControllerId), Steinberg::PClassInfo::kManyInstances, kVstComponentControllerClass, "Rachana Test Discrete Controller", 0, "", "1.0.0", kVstVersionString, RachanaAudioTest::FixtureController::createDiscrete)
