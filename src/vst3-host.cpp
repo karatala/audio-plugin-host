@@ -283,6 +283,16 @@ public:
             if (!std::isfinite(value)) throw std::runtime_error("The plugin returned invalid audio. Stop playback and select another plugin.");
             samples[idx * 2 + channel] = value;
         }
+        // Additional output buses follow the main output as stereo blocks of the same size, in the reported order. A mono bus is copied to both channels.
+        for (const auto& bus : this->audioOutputBuses) {
+            if (bus.index >= static_cast<uint32_t>(this->data.numOutputs) || this->data.outputs[bus.index].numChannels < 1) throw std::runtime_error("The plugin changed its audio outputs. Stop playback and reopen the instrument.");
+            const auto& output = this->data.outputs[bus.index];
+            for (uint32_t idx = 0; idx < frames; idx++) for (int32 channel = 0; channel < 2; channel++) {
+                const float value = output.channelBuffers32[std::min(channel, output.numChannels - 1)][idx];
+                if (!std::isfinite(value)) throw std::runtime_error("The plugin returned invalid audio. Stop playback and select another plugin.");
+                samples.push_back(value);
+            }
+        }
         this->editor->recording().endBlock();
         std::cout << "AUDIO " << samples.size() * sizeof(float) << '\n';
         std::cout.write(reinterpret_cast<const char*>(samples.data()), samples.size() * sizeof(float));
@@ -525,8 +535,9 @@ private:
         return result;
     }
     struct AudioInputBus { uint32_t index; int32 channels; std::string name; bool auxiliary; };
+    struct AudioOutputBus { uint32_t index; int32 channels; std::string name; };
     void configureAudioBuses() {
-        this->audioInputBuses.clear();
+        this->audioInputBuses.clear(); this->audioOutputBuses.clear();
         const int32 inputCount = this->component->getBusCount(kAudio, kInput);
         if (inputCount < 0 || inputCount > 64) throw std::runtime_error("Cannot read this plugin's audio inputs. Use a plugin with at most 64 input buses.");
         for (const auto direction : { kInput, kOutput }) {
@@ -535,12 +546,18 @@ private:
                 if (this->component->getBusInfo(kAudio, direction, idx, info) != kResultOk) throw std::runtime_error("Cannot read the plugin audio connections. Reinstall the plugin or select another one.");
                 const bool ordinary = !(info.flags & BusInfo::kIsControlVoltage);
                 const bool supported = ordinary && info.channelCount >= 1 && info.channelCount <= 2;
+                // Additional outputs are aux buses after the main output. At most 16 are activated and returned after the main output in each render reply.
+                const bool auxiliaryOutput = direction == kOutput && idx > 0 && info.busType == kAux && supported && this->audioOutputBuses.size() < 16;
                 const bool auxiliary = direction == kInput && idx > 0 && info.busType == kAux && supported;
-                const bool enabled = info.busType == kMain || auxiliary;
+                const bool enabled = info.busType == kMain || auxiliary || auxiliaryOutput;
                 const auto activated = this->component->activateBus(kAudio, direction, idx, enabled);
                 if (direction == kInput && enabled && supported && activated == kResultOk) {
                     info.name[127] = 0;
                     this->audioInputBuses.push_back({ static_cast<uint32_t>(idx), info.channelCount, StringConvert::convert(info.name), info.busType == kAux });
+                }
+                if (auxiliaryOutput && activated == kResultOk) {
+                    info.name[127] = 0;
+                    this->audioOutputBuses.push_back({ static_cast<uint32_t>(idx), info.channelCount, StringConvert::convert(info.name) });
                 }
             }
             for (int32 idx = 0; idx < this->component->getBusCount(kEvent, direction); idx++) this->component->activateBus(kEvent, direction, idx, idx == 0);
@@ -552,6 +569,11 @@ private:
             const auto& bus = this->audioInputBuses[idx];
             if (idx) description << ',';
             description << "{\"index\":" << bus.index << ",\"name\":" << jsonString(bus.name) << ",\"channels\":" << bus.channels << ",\"kind\":" << jsonString(bus.auxiliary ? "aux" : "main") << '}';
+        }
+        for (size_t idx = 0; idx < this->audioOutputBuses.size(); idx++) {
+            const auto& bus = this->audioOutputBuses[idx];
+            if (idx || !this->audioInputBuses.empty()) description << ',';
+            description << "{\"index\":" << bus.index << ",\"name\":" << jsonString(bus.name) << ",\"channels\":" << bus.channels << ",\"kind\":\"output\"}";
         }
         description << ']'; const auto bytes = description.str();
         if (bytes.size() > 64 * 1024) throw std::runtime_error("The plugin returned too many audio input details. Select another plugin.");
@@ -640,6 +662,7 @@ private:
     ParameterChanges outputParameters;
     ProcessContext context {};
     std::vector<AudioInputBus> audioInputBuses;
+    std::vector<AudioOutputBus> audioOutputBuses;
     std::map<std::pair<int16, int32>, Event> activeNotes;
     bool keyBasedReleases = false;
     std::vector<Event> resetNotes;

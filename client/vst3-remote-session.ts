@@ -1,8 +1,8 @@
-import { encodeVst3Render, decodeVst3Samples, parseVst3Latency, parseVst3Tail, type Vst3AudioBlock } from "./vst3-audio";
+import { encodeVst3Render, decodeVst3RenderedAudio, parseVst3Latency, parseVst3Tail, type Vst3AudioBlock } from "./vst3-audio";
 import { encodeVst3State, decodeVst3State, type Vst3State } from "./vst3-state";
 import { Vst3ProcessError } from "./vst3-errors";
 import { parseVst3PitchCapabilities, parseVst3PitchCapabilitiesHeader, type Vst3PitchCapabilities } from "./vst3-pitch";
-import { parseVst3AudioInputBuses, parseVst3AudioInputBusesHeader, validateVst3AudioInputs, Vst3AudioInputError, type Vst3AudioInputBus } from "./vst3-buses";
+import { parseVst3AudioInputBuses, parseVst3AudioInputBusesHeader, validateVst3AudioInputs, vst3AuxiliaryOutputIndices, Vst3AudioInputError, type Vst3AudioInputBus } from "./vst3-buses";
 import { decodeVst3Parameters } from "./vst3-editor";
 import { decodeVst3MidiControllers } from "./vst3-midi-mapping";
 import { decodeVst3ParameterConversion, encodeVst3ParameterConversionRequest, Vst3ParameterConversionError, type Vst3ParameterConversionRequest } from "./vst3-parameter-conversion";
@@ -31,7 +31,7 @@ export class Vst3RemoteSession {
   async render(block: Vst3AudioBlock) {
     validateVst3AudioInputs(block.inputs ?? [], block.samples.length / 2, this.currentAudioInputBuses);
     const response = await this.operation("POST", encodeVst3Render(block));
-    try { return decodeVst3Samples(response, block.samples.length); }
+    try { return decodeVst3RenderedAudio(response, block.samples.length, vst3AuxiliaryOutputIndices(this.currentAudioInputBuses)); }
     catch (error) { void this.close().catch(() => {}); throw error; }
   }
   async save() {

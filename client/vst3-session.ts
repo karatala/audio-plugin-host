@@ -1,12 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { encodeVst3Render, decodeVst3Samples, parseVst3Latency, parseVst3Tail, type Vst3AudioBlock } from "./vst3-audio";
+import { encodeVst3Render, decodeVst3RenderedAudio, parseVst3Latency, parseVst3Tail, type Vst3AudioBlock, type Vst3RenderedAudio } from "./vst3-audio";
 export type { Vst3AudioBlock, Vst3NoteEvent, Vst3ParameterEvent } from "./vst3-audio";
 import type { Vst3State } from "./vst3-state";
 import { decodeVst3Parameters, isVst3ParameterValue, parseVst3EditorStatus, vst3MaxParameterBytes, type Vst3EditorStatus } from "./vst3-editor";
 import { Vst3ProcessError } from "./vst3-errors";
 import { parseVst3PitchCapabilitiesLine, type Vst3PitchCapabilities } from "./vst3-pitch";
 import { decodeVst3MidiControllers, vst3MaxMidiControllerBytes } from "./vst3-midi-mapping";
-import { decodeVst3AudioInputBuses, validateVst3AudioInputs, vst3MaxAudioInputBusBytes, type Vst3AudioInputBus } from "./vst3-buses";
+import { decodeVst3AudioInputBuses, validateVst3AudioInputs, vst3AuxiliaryOutputIndices, vst3MaxAudioInputBusBytes, type Vst3AudioInputBus } from "./vst3-buses";
 import { decodeVst3ParameterConversion, encodeVst3ParameterConversionRequest, Vst3ParameterConversionError, vst3MaxParameterConversionBytes, type Vst3ParameterConversionRequest } from "./vst3-parameter-conversion";
 import { decodeVst3RecordingSnapshot, encodeVst3RecordingConfig, encodeVst3ParameterGesture, Vst3ParameterRecordingError, vst3MaxRecordingBytes, type Vst3RecordingConfig, type Vst3ParameterGesture } from "./vst3-parameter-recording";
 export type { Vst3State } from "./vst3-state";
@@ -88,15 +88,16 @@ export class Vst3Session {
     this.queue = operation;
     return operation;
   }
-  render(block: Vst3AudioBlock): Promise<Float32Array> {
+  render(block: Vst3AudioBlock): Promise<Vst3RenderedAudio> {
     let data: Uint8Array;
     try { validateVst3AudioInputs(block.inputs ?? [], block.samples.length / 2, this.currentAudioInputBuses); data = encodeVst3Render(block); } catch (error) { return Promise.reject(error); }
     return this.operation(async () => {
       this.child.stdin.write(data);
       const reply = await this.line();
       if (reply.startsWith("ERROR ")) { const detail: unknown = JSON.parse(reply.slice(6)); if (typeof detail === "string") throw new Vst3RenderError(detail); }
-      if (reply !== `AUDIO ${block.samples.byteLength}`) throw new Error("The plugin returned an incomplete audio block. Reopen it and try again.");
-      return decodeVst3Samples(await this.bytes(block.samples.byteLength), block.samples.length);
+      const outputs = vst3AuxiliaryOutputIndices(this.currentAudioInputBuses), size = block.samples.byteLength * (1 + outputs.length);
+      if (reply !== `AUDIO ${size}`) throw new Error("The plugin returned an incomplete audio block. Reopen it and try again.");
+      return decodeVst3RenderedAudio(await this.bytes(size), block.samples.length, outputs);
     });
   }
   save(): Promise<Vst3State> {

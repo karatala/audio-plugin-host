@@ -47,6 +47,27 @@ export function decodeVst3Samples(bytes: Uint8Array, sampleCount: number) {
   return samples;
 }
 
+/** Audio of one additional plugin output bus for the same frames as the main output. */
+export interface Vst3AudioOutput { busIndex: number; samples: Float32Array; }
+/** Main stereo output of a render. auxiliaryOutputs holds the additional output buses, when the plugin has them. */
+export type Vst3RenderedAudio = Float32Array & { auxiliaryOutputs?: Vst3AudioOutput[] };
+export function vst3AuxiliaryOutputs(samples: Float32Array): readonly Vst3AudioOutput[] { return (samples as Vst3RenderedAudio).auxiliaryOutputs ?? []; }
+
+/** Reads a render reply: the main stereo block, then one stereo block for each additional output bus in report order. */
+export function decodeVst3RenderedAudio(bytes: Uint8Array, sampleCount: number, outputIndices: readonly number[]): Vst3RenderedAudio {
+  if (bytes.byteLength !== sampleCount * 4 * (1 + outputIndices.length)) throw new Error("The plugin returned an incomplete audio block. Reopen it and try again.");
+  const main: Vst3RenderedAudio = decodeVst3Samples(bytes.subarray(0, sampleCount * 4), sampleCount);
+  if (outputIndices.length) main.auxiliaryOutputs = outputIndices.map((busIndex, idx) => ({ busIndex, samples: decodeVst3Samples(bytes.subarray((idx + 1) * sampleCount * 4, (idx + 2) * sampleCount * 4), sampleCount) }));
+  return main;
+}
+
+export function encodeVst3RenderedAudio(samples: Float32Array) {
+  const outputs = vst3AuxiliaryOutputs(samples), bytes = new Uint8Array(samples.byteLength * (1 + outputs.length));
+  bytes.set(encodeVst3Samples(samples));
+  outputs.forEach((output, idx) => { if (output.samples.length !== samples.length) throw new Error("The plugin returned an incomplete audio block. Reopen it and try again."); bytes.set(encodeVst3Samples(output.samples), (idx + 1) * samples.byteLength); });
+  return bytes;
+}
+
 export function encodeVst3Render(block: Vst3AudioBlock) {
   const { frames, notes, parameters, controls, inputs } = validateBlock(block);
   const header = new TextEncoder().encode(`render ${frames} ${block.samplePosition} ${block.tempo} ${block.quarterPosition} ${block.playing ? 1 : 0} ${notes.length} ${parameters.length} ${controls.length} ${inputs.length}\n`);
@@ -103,3 +124,4 @@ export function decodeVst3Render(bytes: Uint8Array): Vst3AudioBlock {
 }
 import { validateVst3AudioInputs, vst3MaxAuxiliaryInputs, type Vst3AudioInput } from "./vst3-buses";
 export type { Vst3AudioInput, Vst3AudioInputBus } from "./vst3-buses";
+export { vst3AuxiliaryOutputIndices } from "./vst3-buses";

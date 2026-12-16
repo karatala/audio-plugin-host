@@ -1,21 +1,27 @@
-export interface Vst3AudioInputBus { index: number; name: string; channels: number; kind: "main" | "aux"; }
+// kind "output" is an additional (auxiliary) output bus of the plugin. Its index is the native output bus index, always 1 or more.
+export interface Vst3AudioInputBus { index: number; name: string; channels: number; kind: "main" | "aux" | "output"; }
 export interface Vst3AudioInput { busIndex: number; samples: Float32Array; }
 export const vst3MaxAudioInputBuses = 64;
 export const vst3MaxAuxiliaryInputs = 16;
+export const vst3MaxAuxiliaryOutputs = 16;
 export const vst3MaxAudioInputBusBytes = 64 * 1024;
 export class Vst3AudioInputError extends Error {}
 
 export function parseVst3AudioInputBuses(value: unknown): Vst3AudioInputBus[] {
   const invalid = () => new Error("Cannot read this plugin's audio inputs. Reopen the plugin with the matching audio host, then select an available sidechain input.");
-  if (!Array.isArray(value) || value.length > vst3MaxAudioInputBuses) throw invalid();
-  const indices = new Set<number>();
-  return value.map(entry => {
+  if (!Array.isArray(value) || value.length > vst3MaxAudioInputBuses + vst3MaxAuxiliaryOutputs) throw invalid();
+  const indices = new Set<string>();
+  const buses = value.map(entry => {
     if (!entry || typeof entry !== "object") throw invalid();
-    const bus = entry as Vst3AudioInputBus;
-    if (!Number.isInteger(bus.index) || bus.index < 0 || bus.index >= vst3MaxAudioInputBuses || indices.has(bus.index) || typeof bus.name !== "string" || bus.name.length > 128 || bus.channels !== 1 && bus.channels !== 2 || bus.kind !== "main" && bus.kind !== "aux" || bus.kind === "aux" && bus.index === 0) throw invalid();
-    indices.add(bus.index); return { index: bus.index, name: bus.name, channels: bus.channels, kind: bus.kind };
+    const bus = entry as Vst3AudioInputBus, key = `${bus.kind === "output" ? "output" : "input"}:${bus.index}`;
+    if (!Number.isInteger(bus.index) || bus.index < 0 || bus.index >= vst3MaxAudioInputBuses || indices.has(key) || typeof bus.name !== "string" || bus.name.length > 128 || bus.channels !== 1 && bus.channels !== 2 || bus.kind !== "main" && bus.kind !== "aux" && bus.kind !== "output" || bus.kind !== "main" && bus.index === 0) throw invalid();
+    indices.add(key); return { index: bus.index, name: bus.name, channels: bus.channels, kind: bus.kind };
   });
+  if (buses.filter(bus => bus.kind === "output").length > vst3MaxAuxiliaryOutputs || buses.filter(bus => bus.kind !== "output").length > vst3MaxAudioInputBuses) throw invalid();
+  return buses;
 }
+/** Native indices of the additional output buses, in the order of their audio after the main output in a render reply. */
+export function vst3AuxiliaryOutputIndices(buses: readonly Vst3AudioInputBus[]) { return buses.filter(bus => bus.kind === "output").map(bus => bus.index); }
 export function decodeVst3AudioInputBuses(bytes: Uint8Array) {
   let value: unknown;
   try { if (bytes.byteLength > vst3MaxAudioInputBusBytes) throw new Error(); value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
