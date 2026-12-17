@@ -159,12 +159,6 @@ public:
         }
     }
 private:
-    static bool safeNested(const std::string& line) {
-        std::istringstream command(line);
-        std::string operation, action, extra; command >> operation;
-        if (operation == "render" || operation == "save" || operation == "parameters" || operation == "parameter" || operation == "parameter-conversion" || operation == "pitch-capabilities" || operation == "midi-controllers" || operation == "recording-config" || operation == "recording-gesture" || operation == "recording-drain") return true;
-        return operation == "editor" && command >> action && action == "status" && !(command >> extra);
-    }
     void dispatch(const std::string& line) {
         this->dispatching = true; this->input.setDispatching(true);
         try { @autoreleasepool { this->stopped = !this->handler(line); } }
@@ -175,7 +169,7 @@ private:
         if (this->dispatching || this->deferred || this->failure || this->stopped) return;
         try {
             while (const auto line = this->input.takeHeader()) {
-                if (!safeNested(*line)) { this->deferred = *line; return; }
+                if (!isNestedSafeHostCommand(*line)) { this->deferred = *line; return; }
                 this->dispatch(*line);
                 if (this->stopped) return;
             }

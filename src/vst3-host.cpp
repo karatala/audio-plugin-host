@@ -729,6 +729,8 @@ int run(const std::vector<std::string>& arguments) {
     Plugin plugin(arguments[1], arguments[2], sampleRate, arguments.size() == 5);
 #if defined(__APPLE__)
     runMacHostCommands([&plugin](const std::string& line) { return processHostCommand(plugin, line); });
+#elif defined(_WIN32)
+    runWindowsHostCommands([&plugin](const std::string& line) { return processHostCommand(plugin, line); });
 #else
     std::string line;
     while (readHostLine(line)) if (!processHostCommand(plugin, line)) break;
